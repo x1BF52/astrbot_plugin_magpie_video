@@ -1,0 +1,84 @@
+{
+  "api_base": {
+    "description": "Magpie / OpenAI 视频网关地址",
+    "type": "string",
+    "hint": "例如 http://127.0.0.1:3426 或 https://你的域名或IP:3431（带不带 /v1 均可）",
+    "default": "http://127.0.0.1:3426"
+  },
+  "api_key": {
+    "description": "Magpie Gateway Key（Bearer Token）",
+    "type": "string",
+    "hint": "本地 127.0.0.1 访问可留空；跨机/公网访问请用 magpie gateway-key add astrbot 生成并填入",
+    "default": ""
+  },
+  "default_model": {
+    "description": "默认视频生成模型",
+    "type": "string",
+    "hint": "如 mpccb/workbuddy/kling-video-v3",
+    "default": "mpccb/workbuddy/kling-video-v3"
+  },
+  "available_models": {
+    "description": "可用视频模型列表（供别名匹配与 /video_models 展示）",
+    "type": "list",
+    "hint": "支持在自然语言或指令里直接写关键词（如 kling、minimax、workbuddy-ai）自动匹配",
+    "default": [
+      "mpccb/workbuddy/kling-video-v3",
+      "mpccb/workbuddy/minimax-video-h3",
+      "mpccb/workbuddy-ai/kling-video-v3"
+    ]
+  },
+  "default_seconds": {
+    "description": "默认视频时长（秒）",
+    "type": "int",
+    "hint": "有效范围 1-15，建议默认 5 秒",
+    "default": 5
+  },
+  "default_size": {
+    "description": "默认画面比例或分辨率",
+    "type": "string",
+    "hint": "如 16:9、9:16、1:1、4:3、3:4 或 1280x720",
+    "default": "16:9"
+  },
+  "verify_ssl": {
+    "description": "是否校验 HTTPS 证书",
+    "type": "bool",
+    "hint": "直连 Magpie 自签证书端口（如 :3431）时请设为 false；走正式 HTTPS 域名时保持 true",
+    "default": true
+  },
+  "initial_poll_delay": {
+    "description": "提交后首次查询等待秒数",
+    "type": "int",
+    "hint": "避免过早轮询触发上游 429 限流，建议 20-30 秒",
+    "default": 25
+  },
+  "poll_interval": {
+    "description": "状态轮询间隔（秒）",
+    "type": "int",
+    "hint": "WorkBuddy 上游限流较严，建议 10-15 秒",
+    "default": 12
+  },
+  "rate_limit_backoff": {
+    "description": "遇到 429 限流时的额外退避秒数",
+    "type": "int",
+    "hint": "遇到 429 (14003) 不会中断任务，会自动退避后继续轮询",
+    "default": 15
+  },
+  "max_wait_seconds": {
+    "description": "单次任务最大自动等待秒数",
+    "type": "int",
+    "hint": "QQ 官方 Bot 被动回复 msg_id 有效期为 300 秒，建议设为 260-270 秒留出上传时间；超时后可用 /video_get 取回",
+    "default": 265
+  },
+  "enable_llm_tool": {
+    "description": "启用 LLM 自然语言工具调用",
+    "type": "bool",
+    "hint": "开启后可直接在 QQ 里用自然语言让机器人生成视频；关闭则仅允许 /video 指令",
+    "default": true
+  },
+  "max_concurrent_tasks": {
+    "description": "同时允许运行的最大视频生成任务数",
+    "type": "int",
+    "hint": "防止并发过多触发上游限流，建议 2-3",
+    "default": 2
+  }
+}

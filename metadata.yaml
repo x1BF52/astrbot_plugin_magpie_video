@@ -1,0 +1,5 @@
+name: astrbot_plugin_magpie_video
+desc: 接入 Magpie / OpenAI 兼容 /v1/videos 视频生成接口，支持自然语言工具调用、指令文生视频/图生视频、429 智能退避轮询与 QQ 官方 Bot 原生视频发送。
+version: 1.0.0
+author: x1BF52
+repo: https://github.com/x1BF52/astrbot_plugin_magpie_video
