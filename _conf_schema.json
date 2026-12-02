@@ -6,21 +6,33 @@
     "default": "http://127.0.0.1:3426"
   },
   "api_key": {
-    "description": "Magpie Gateway Key（Bearer Token）",
+    "description": "Magpie Gateway Key（支持多个 Key 逗号或换行分隔轮询）",
     "type": "string",
     "hint": "本地 127.0.0.1 访问可留空；跨机/公网访问请用 magpie gateway-key add astrbot 生成并填入",
     "default": ""
   },
+  "proxy": {
+    "description": "HTTP 代理地址（可选）",
+    "type": "string",
+    "hint": "留空则直连，例如 http://127.0.0.1:7890",
+    "default": ""
+  },
+  "verify_ssl": {
+    "description": "是否校验 HTTPS 证书",
+    "type": "bool",
+    "hint": "直连 Magpie 自签证书端口（如 :3431）时请设为 false；走正式 HTTPS 域名时保持 true",
+    "default": true
+  },
   "default_model": {
     "description": "默认视频生成模型",
     "type": "string",
-    "hint": "如 mpccb/workbuddy/kling-video-v3",
+    "hint": "如 mpccb/workbuddy/kling-video-v3（也可在聊天里用 /视频模型 <序号> 动态切换）",
     "default": "mpccb/workbuddy/kling-video-v3"
   },
   "available_models": {
-    "description": "可用视频模型列表（供别名匹配与 /video_models 展示）",
+    "description": "可用视频模型列表（供别名匹配与 /视频模型 切换）",
     "type": "list",
-    "hint": "支持在自然语言或指令里直接写关键词（如 kling、minimax、workbuddy-ai）自动匹配",
+    "hint": "支持自然语言或指令里写关键词（如 kling、minimax、workbuddy-ai）自动匹配",
     "default": [
       "mpccb/workbuddy/kling-video-v3",
       "mpccb/workbuddy/minimax-video-h3",
@@ -39,11 +51,15 @@
     "hint": "如 16:9、9:16、1:1、4:3、3:4 或 1280x720",
     "default": "16:9"
   },
-  "verify_ssl": {
-    "description": "是否校验 HTTPS 证书",
-    "type": "bool",
-    "hint": "直连 Magpie 自签证书端口（如 :3431）时请设为 false；走正式 HTTPS 域名时保持 true",
-    "default": true
+  "presets": {
+    "description": "视频风格/运镜预设列表（格式：名称:提示词内容）",
+    "type": "list",
+    "hint": "可在 /视频 <预设名> <描述> 或自然语言里调用，也可用 /视频预设 命令管理",
+    "default": [
+      "电影感: cinematic lighting, smooth slow push-in camera, shallow depth of field, natural motion, film color grading",
+      "慢动作特写: ultra smooth slow motion close-up shot, static camera, crisp physical details, soft directional light",
+      "动漫动感: high-quality anime style, fluid character animation, expressive hair and cloth movement, dynamic tracking camera"
+    ]
   },
   "initial_poll_delay": {
     "description": "提交后首次查询等待秒数",
@@ -66,19 +82,55 @@
   "max_wait_seconds": {
     "description": "单次任务最大自动等待秒数",
     "type": "int",
-    "hint": "QQ 官方 Bot 被动回复 msg_id 有效期为 300 秒，建议设为 260-270 秒留出上传时间；超时后可用 /video_get 取回",
+    "hint": "QQ 官方 Bot 被动回复 msg_id 有效期为 300 秒，建议设为 260-265 秒留出上传时间；超时后可用 /取视频 <编号> 补发",
     "default": 265
   },
-  "enable_llm_tool": {
-    "description": "启用 LLM 自然语言工具调用",
+  "max_concurrent_tasks": {
+    "description": "同时执行的最大视频生成并发数",
+    "type": "int",
+    "hint": "超出并发的任务会自动进入排队等待，建议 2",
+    "default": 2
+  },
+  "max_queued_tasks": {
+    "description": "允许排队等待的最大任务数",
+    "type": "int",
+    "hint": "超出并发+队列上限时才会拒绝新请求，建议 6",
+    "default": 6
+  },
+  "task_history_limit": {
+    "description": "持久化的历史任务最大保留条数",
+    "type": "int",
+    "hint": "用于 /视频任务 和 /取视频 <编号> 查询",
+    "default": 50
+  },
+  "persist_videos": {
+    "description": "是否本地保留已生成的 MP4 文件",
     "type": "bool",
-    "hint": "开启后可直接在 QQ 里用自然语言让机器人生成视频；关闭则仅允许 /video 指令",
+    "hint": "关闭则发送后立即删除临时文件；开启后 /取视频 <编号> 可直接秒发无需重新下载",
+    "default": false
+  },
+  "persist_video_limit": {
+    "description": "本地保留 MP4 最大文件数",
+    "type": "int",
+    "hint": "仅 persist_videos 开启时生效，超出自动清理最旧文件",
+    "default": 20
+  },
+  "context_image_ttl_minutes": {
+    "description": "会话近期图片缓存有效期（分钟）",
+    "type": "int",
+    "hint": "缓存用户最近发过的图片，支持下一句直接说“把刚才那张图动起来”而无需引用",
+    "default": 30
+  },
+  "enable_llm_tool": {
+    "description": "启用 LLM 自然语言视频工具（generate_video / manage_video_tasks）",
+    "type": "bool",
+    "hint": "开启后可直接在 QQ 里用自然语言生成、查询、取消或重发视频",
     "default": true
   },
-  "max_concurrent_tasks": {
-    "description": "同时允许运行的最大视频生成任务数",
-    "type": "int",
-    "hint": "防止并发过多触发上游限流，建议 2-3",
-    "default": 2
+  "inject_llm_skill_prompt": {
+    "description": "向 LLM 注入轻量视频生成技能与当前任务上下文",
+    "type": "bool",
+    "hint": "配合插件自带的 skills/magpie-video-generation/SKILL.md，即使未启用沙盒 Skills 也能让 LLM 精准调用工具",
+    "default": true
   }
 }

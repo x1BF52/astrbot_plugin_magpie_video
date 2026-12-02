@@ -9,7 +9,9 @@ import logging
 import os
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -34,6 +36,10 @@ class VideoTimeoutError(VideoAPIError):
     """Video generation exceeded max_wait_seconds (can be retrieved later via video_id)."""
 
 
+class VideoGenerationFailedError(VideoAPIError):
+    """Remote video generation task terminated with failed/cancelled status."""
+
+
 @dataclass
 class VideoJob:
     video_id: str
@@ -53,6 +59,20 @@ def normalize_videos_base_url(api_base: str) -> str:
     return f"{base}/v1/videos"
 
 
+def parse_api_keys(raw_keys: str | list[str] | None) -> list[str]:
+    """Parse one or multiple API keys separated by comma or newline."""
+    if not raw_keys:
+        return []
+    if isinstance(raw_keys, list):
+        items = [str(x).strip() for x in raw_keys]
+    else:
+        items = []
+        for line in str(raw_keys).replace("，", ",").splitlines():
+            for part in line.split(","):
+                items.append(part.strip())
+    return [k for k in items if k]
+
+
 def guess_image_mime(raw_bytes: bytes) -> str:
     """Sniff image MIME type from magic bytes."""
     if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -67,7 +87,7 @@ def guess_image_mime(raw_bytes: bytes) -> str:
 
 
 def b64_to_data_url(b64_data: str) -> str:
-    """Convert raw base64 string (or existing data URL) into a valid data:image/... URL."""
+    """Convert raw base64 string (or existing data/http URL) into a valid data:image/... URL."""
     s = b64_data.strip()
     if s.startswith(("data:", "http://", "https://")):
         return s
@@ -105,26 +125,37 @@ def _extract_error_message(body_text: str) -> str:
 
 
 class MagpieVideoClient:
-    """Async client for Magpie /v1/videos endpoints with gentle 429-aware polling."""
+    """Async client for Magpie /v1/videos endpoints with multi-key rotation and gentle 429-aware polling."""
 
     def __init__(
         self,
         api_base: str,
-        api_key: str = "",
+        api_key: str | list[str] = "",
         verify_ssl: bool = True,
+        proxy: str = "",
         request_timeout: float = 60.0,
         download_timeout: float = 120.0,
     ) -> None:
         self.videos_url = normalize_videos_base_url(api_base)
-        self.api_key = (api_key or "").strip()
+        self.api_keys = parse_api_keys(api_key)
+        self._key_idx = 0
         self.verify_ssl = verify_ssl
+        self.proxy = (proxy or "").strip() or None
         self.request_timeout = request_timeout
         self.download_timeout = download_timeout
 
-    def _headers(self, json_body: bool = False) -> dict[str, str]:
+    def _pick_key(self) -> str:
+        if not self.api_keys:
+            return ""
+        key = self.api_keys[self._key_idx % len(self.api_keys)]
+        self._key_idx = (self._key_idx + 1) % len(self.api_keys)
+        return key
+
+    def _headers(self, *, api_key: str = "", json_body: bool = False) -> dict[str, str]:
         headers: dict[str, str] = {}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        key = api_key or self._pick_key()
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
         if json_body:
             headers["Content-Type"] = "application/json"
         return headers
@@ -140,7 +171,8 @@ class MagpieVideoClient:
         size: str | None = None,
         input_reference: str | None = None,
         reference_images: list[str] | None = None,
-    ) -> VideoJob:
+    ) -> tuple[VideoJob, str]:
+        """Submit video generation task. Returns (VideoJob, used_api_key)."""
         payload: dict[str, Any] = {
             "model": model,
             "prompt": prompt,
@@ -154,13 +186,15 @@ class MagpieVideoClient:
         if reference_images:
             payload["reference_images"] = reference_images
 
+        used_key = self._pick_key()
         timeout = aiohttp.ClientTimeout(total=self.request_timeout)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(
                 self.videos_url,
-                headers=self._headers(json_body=True),
+                headers=self._headers(api_key=used_key, json_body=True),
                 json=payload,
                 ssl=self._ssl_param(),
+                proxy=self.proxy,
             ) as resp:
                 text = await resp.text()
                 if _is_rate_limited(resp.status, text):
@@ -182,22 +216,24 @@ class MagpieVideoClient:
         if not video_id:
             raise VideoAPIError(f"响应缺少视频任务 ID: {text[:200]}")
 
-        return VideoJob(
+        job = VideoJob(
             video_id=video_id,
             model=str(data.get("model") or model),
-            status=str(data.get("status") or "queued"),
+            status=str(data.get("status") or "queued").lower(),
             progress=int(data.get("progress") or 0),
             raw=data,
         )
+        return job, used_key
 
-    async def get_video(self, video_id: str) -> VideoJob:
+    async def get_video(self, video_id: str, *, api_key: str = "") -> VideoJob:
         url = f"{self.videos_url}/{video_id}"
         timeout = aiohttp.ClientTimeout(total=self.request_timeout)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(
                 url,
-                headers=self._headers(),
+                headers=self._headers(api_key=api_key),
                 ssl=self._ssl_param(),
+                proxy=self.proxy,
             ) as resp:
                 text = await resp.text()
                 if _is_rate_limited(resp.status, text):
@@ -231,10 +267,13 @@ class MagpieVideoClient:
     async def wait_until_ready(
         self,
         video_id: str,
+        *,
+        api_key: str = "",
         initial_delay: float = 25.0,
         poll_interval: float = 12.0,
         rate_limit_backoff: float = 15.0,
         max_wait_seconds: float = 265.0,
+        on_progress: Callable[[VideoJob], None] | None = None,
     ) -> VideoJob:
         start = time.monotonic()
         deadline = start + max(10.0, max_wait_seconds)
@@ -247,10 +286,15 @@ class MagpieVideoClient:
         consecutive_net_errors = 0
         while True:
             try:
-                job = await self.get_video(video_id)
+                job = await self.get_video(video_id, api_key=api_key)
                 consecutive_net_errors = 0
             except VideoRateLimitError as exc:
-                logger.warning("[magpie_video] 轮询 %s 遇到限流，退避 %.0fs: %s", video_id, rate_limit_backoff, exc)
+                logger.warning(
+                    "[magpie_video] 轮询 %s 遇到限流，退避 %.0fs: %s",
+                    video_id,
+                    rate_limit_backoff,
+                    exc,
+                )
                 remaining = deadline - time.monotonic()
                 if remaining <= 3:
                     raise VideoTimeoutError(
@@ -261,7 +305,12 @@ class MagpieVideoClient:
                 continue
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 consecutive_net_errors += 1
-                logger.warning("[magpie_video] 轮询 %s 网络抖动 (%d/3): %s", video_id, consecutive_net_errors, exc)
+                logger.warning(
+                    "[magpie_video] 轮询 %s 网络抖动 (%d/3): %s",
+                    video_id,
+                    consecutive_net_errors,
+                    exc,
+                )
                 if consecutive_net_errors >= 3:
                     raise VideoAPIError(
                         f"轮询网络连续失败: {exc}",
@@ -269,9 +318,18 @@ class MagpieVideoClient:
                     ) from exc
                 remaining = deadline - time.monotonic()
                 if remaining <= 3:
-                    raise VideoTimeoutError(f"等待视频超时，任务 ID: {video_id}", video_id=video_id) from exc
+                    raise VideoTimeoutError(
+                        f"等待视频超时，任务 ID: {video_id}",
+                        video_id=video_id,
+                    ) from exc
                 await asyncio.sleep(min(poll_interval, remaining))
                 continue
+
+            if on_progress is not None:
+                try:
+                    on_progress(job)
+                except Exception:
+                    pass
 
             if job.status in ("completed", "succeeded", "done"):
                 return job
@@ -284,7 +342,7 @@ class MagpieVideoClient:
                         err_detail = str(raw_err.get("message") or raw_err)
                     elif raw_err:
                         err_detail = str(raw_err)
-                raise VideoAPIError(
+                raise VideoGenerationFailedError(
                     f"视频生成失败 (status={job.status}){': ' + err_detail if err_detail else ''}",
                     video_id=video_id,
                 )
@@ -297,19 +355,33 @@ class MagpieVideoClient:
                 )
             await asyncio.sleep(min(max(3.0, poll_interval), remaining))
 
-    async def download_video_to_temp(self, video_id: str) -> str:
-        """Download completed MP4 to a temporary file and return its path."""
+    async def download_video(
+        self,
+        video_id: str,
+        *,
+        api_key: str = "",
+        dest_path: Path | None = None,
+    ) -> str:
+        """Download completed MP4 to dest_path (or a temp file) and return its path."""
         url = f"{self.videos_url}/{video_id}/content"
         timeout = aiohttp.ClientTimeout(total=self.download_timeout)
 
-        fd, tmp_path = tempfile.mkstemp(prefix="astrbot_magpie_video_", suffix=".mp4")
-        os.close(fd)
+        if dest_path is not None:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = str(dest_path.with_suffix(".mp4.part"))
+            final_path = str(dest_path)
+        else:
+            fd, tmp_path = tempfile.mkstemp(prefix="astrbot_magpie_video_", suffix=".mp4")
+            os.close(fd)
+            final_path = tmp_path
+
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get(
                     url,
-                    headers=self._headers(),
+                    headers=self._headers(api_key=api_key),
                     ssl=self._ssl_param(),
+                    proxy=self.proxy,
                 ) as resp:
                     if resp.status >= 400:
                         text = await resp.text()
@@ -329,7 +401,9 @@ class MagpieVideoClient:
                             f"下载的视频文件异常偏小 ({total_bytes} bytes)",
                             video_id=video_id,
                         )
-            return tmp_path
+            if tmp_path != final_path:
+                os.replace(tmp_path, final_path)
+            return final_path
         except Exception:
             if os.path.exists(tmp_path):
                 try:
