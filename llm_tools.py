@@ -172,10 +172,11 @@ class GenerateVideoTool(FunctionTool[AstrAgentContext]):
 
     name: str = "generate_video"
     description: str = (
-        "提交异步视频生成任务（支持文生视频、单图首帧图生视频、多图主体参考与多镜头短片）。"
-        "后台纯主动推送，无超时限制，生成完成后会自动把 MP4 发送到当前聊天。"
-        "注意：版权 IP 角色名/明星名必须改写为具体外貌服饰描述，避免触发风控；"
-        "提交成功后只需简短回复用户任务编号与参数，切勿重复调用。"
+        "提交异步视频生成任务（支持文生视频、首帧图生视频、多图参考与多镜头短片）。"
+        "调用前应先像导演一样自主规划逐秒分镜、画面布局、镜头走向、原创台词时机与音效，"
+        "并在用户未指定时按剧本内容自主选择最合适的 model、seconds 和 size。"
+        "注意双层防风控：既不直写版权 IP/明星名（防 1026），也不做 1:1 撞脸描写（防 1027 输出审核），应做原创视觉重构。"
+        "后台纯主动推送无超时，返回 ok=true 后简短汇报编号、参数与分镜摘要即可，严禁重复调用。"
     )
     parameters: dict[str, Any] = Field(
         default_factory=lambda: {
@@ -184,23 +185,33 @@ class GenerateVideoTool(FunctionTool[AstrAgentContext]):
                 "prompt": {
                     "type": "string",
                     "description": (
-                        "必填。结构化视频镜头脚本/画面动作描述（推荐英文，保留中文对白原文）。"
-                        "包含主体外观、环境压力细节、具体物理微动作、镜头运镜与声景；禁止空洞懒词与版权IP直写。"
+                        "必填。高精度导演级视频脚本（推荐英文镜头描述，中文台词保留原文加引号）。"
+                        "必须写清：[角色/物体视觉锚点] + 按秒切片分镜（如 Shot 1 (0-3s) / Shot 2 (3-6s)...，每镜含前中后景画面布局、完整运镜轨迹、物理微动作、精确到秒的台词/语气及同步音效）+ 光影与整体声景。"
+                        "禁止笼统梗概、禁止空洞懒词、禁止版权 IP 直写或 1:1 撞脸描述。"
                     ),
                 },
                 "seconds": {
                     "type": "integer",
-                    "description": "可选。视频时长（整数秒，1-15；MiniMax H3 建议 4-15，Kling v3 多镜头建议 8-15）。不指定可省略。",
+                    "description": (
+                        "视频时长（整数秒，1-15）。用户未指定时，请根据你设计的剧本主动选择："
+                        "单镜微动 5-6s、二段式反转 8-10s、完整 3-5 镜头短片/含台词 12-15s（MiniMax H3 需 4-15s，Kling v3 需 3-15s）。"
+                    ),
                     "minimum": 1,
                     "maximum": 15,
                 },
                 "size": {
                     "type": "string",
-                    "description": "可选。画面比例（16:9、9:16、1:1、4:3、3:4、3:2、2:3）或分辨率（如 1280x720），也接受 横屏/竖屏/方形。不指定可省略。",
+                    "description": (
+                        "画面比例或分辨率（16:9、9:16、1:1、4:3、3:4、3:2、2:3、1280x720，亦支持 横屏/竖屏/方形）。"
+                        "用户未指定时，按剧本构图主动选择：宏大场景/双人对峙选 16:9，天降纵深/单人近景/短视频选 9:16。"
+                    ),
                 },
                 "model": {
                     "type": "string",
-                    "description": "可选。视频模型 ID 或关键词（如 kling、minimax、workbuddy-ai、可灵、海螺）。不指定则使用默认模型。",
+                    "description": (
+                        "视频模型 ID 或关键词（kling、minimax、workbuddy-ai、可灵、海螺）。"
+                        "用户未指定时按剧本主动选择：多镜头快切/奇幻动作/多句对白优先选 kling，单镜氛围/细腻声景选 minimax。"
+                    ),
                 },
                 "preset": {
                     "type": "string",
@@ -299,11 +310,11 @@ class GenerateVideoTool(FunctionTool[AstrAgentContext]):
                     "image_count": rec.image_count,
                     "image_mode": rec.image_mode(),
                 },
-                "prompt_used": rec.short_prompt(220),
+                "prompt_used": rec.prompt[:800] + ("…" if len(rec.prompt) > 800 else ""),
                 "delivery_mode": "proactive",
                 "instruction": (
                     "视频任务已受理，后台将持续等待直到生成完成并主动发送 MP4 到当前聊天（不会超时中断）。"
-                    "请简短告知用户任务编号与实际生效参数，不要重复调用 generate_video。"
+                    "请简明回报任务编号、实际生效的模型/时长/画幅，以及你设计的逐秒镜头布局、运镜与台词摘要；严禁重复调用 generate_video。"
                 ),
             }
         )

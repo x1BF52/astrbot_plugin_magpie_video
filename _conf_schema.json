@@ -137,5 +137,11 @@
     "type": "bool",
     "hint": "即使未开启沙盒 Skills 或文件系统不可读，也能让 LLM 自动知晓编剧手册工具、模型列表、预设与近期缓存图片",
     "default": true
+  },
+  "director_provider_id": {
+    "description": "独立导演指令（/导演、/剧本）专用聊天模型 Provider ID（可选）",
+    "type": "string",
+    "hint": "留空则自动复用当前会话默认聊天模型，但强制使用完全隔离的空上下文（contexts=[]），不受人设和历史闲聊干扰；也可填指定强模型 Provider ID",
+    "default": ""
   }
 }

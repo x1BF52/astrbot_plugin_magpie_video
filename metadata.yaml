@@ -1,5 +1,5 @@
 name: astrbot_plugin_magpie_video
-desc: Magpie / OpenAI /v1/videos 视频导演与生成插件：纯主动无超时推送、内置编剧分镜 Skill 与手册读取工具、精准 FunctionTool 参数回传、会话图片缓存、任务队列与 QQ 官方 Bot 原生视频发送。
-version: 3.0.0
+desc: Magpie / OpenAI /v1/videos 独立导演与视频生成插件：零上下文 /导演 与 /剧本 指令、自主编剧定参、纯主动无超时推送、内置 Skill 与手册工具、精准 FunctionTool 参数回传与 QQ 官方 Bot 原生视频发送。
+version: 3.1.0
 author: x1BF52
 repo: https://github.com/x1BF52/astrbot_plugin_magpie_video

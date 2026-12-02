@@ -265,6 +265,9 @@ class VideoTaskManager:
         return "\n".join(lines)
 
     def format_task_detail(self, r: VideoTaskRecord) -> str:
+        prompt_preview = r.prompt.strip()
+        if len(prompt_preview) > 1500:
+            prompt_preview = prompt_preview[:1499] + "…"
         lines = [
             f"🎬 视频任务 #{r.seq}（内部ID: {r.task_id}）",
             f"- 状态: {r.status_label()}" + (f" ({r.progress}%)" if r.progress > 0 else ""),
@@ -273,7 +276,7 @@ class VideoTaskManager:
             + (f" · 预设:{r.preset}" if r.preset else "")
             + (f" · 参考图:{r.image_count}张" if r.image_count > 0 else ""),
             f"- 耗时: {r.elapsed_seconds()}s",
-            f"- 提示词: {r.short_prompt(160)}",
+            f"- 完整提示词:\n{prompt_preview}",
         ]
         if r.video_id:
             lines.append(f"- 远端 ID: {r.video_id}")

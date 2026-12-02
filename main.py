@@ -28,6 +28,7 @@ from astrbot.api.message_components import Image, Plain, Reply, Video
 from astrbot.api.star import Context, Star, StarTools, register
 
 from .context_image_cache import RecentContextImageCache
+from .director import format_director_card, run_isolated_director
 from .llm_tools import (
     GenerateVideoTool,
     GetVideoScriptGuideTool,
@@ -49,7 +50,8 @@ from .video_client import (
 _SIZE_TOKEN_RE = re.compile(r"^(?:\d{1,2}[:：]\d{1,2}|\d{3,4}[xX×]\d{3,4}|横屏|竖屏|方形|480p|720p|1080p)$", re.IGNORECASE)
 _SECONDS_TOKEN_RE = re.compile(r"^(\d{1,2})(?:s|S|秒)$")
 _CMD_PREFIX_RE = re.compile(
-    r"^[!/／]?(?:video_tasks|video_cancel|video_get|video_models|video_presets|video|"
+    r"^[!/／]?(?:video_tasks|video_cancel|video_get|video_models|video_presets|video_script|video_ai|video|"
+    r"director|导演|拍片|ai视频|剧本|分镜|"
     r"视频任务|视频取消|取视频|视频模型|视频预设|生成视频|视频)(?:\s+|$)",
     re.IGNORECASE,
 )
@@ -217,11 +219,17 @@ def extract_quoted_text(event: AstrMessageEvent, max_chars: int = 1000) -> str:
 def format_generation_failure_hint(seq: int, err_text: str) -> str:
     """Provide clear, actionable Chinese feedback for terminal generation failures."""
     low = err_text.lower()
+    if "1027" in low or "output new_sensitive" in low or "output_sensitive" in low:
+        return (
+            f"❌ 视频任务 #{seq} 未通过上游成片输出安全审核（{err_text}）。\n"
+            "说明：输入提示词已通过，但渲染出的成片画面或音频触发了输出风控（常见于：改名后外貌仍高度撞脸知名版权 IP、爆炸/激烈战斗画面过烈，或 MiniMax 输出审核偏严）。\n"
+            "建议：把角色外观进一步原创重构、把爆炸改为柔和光尘/云雾奇观，或用 /导演 --model kling 改走 Kling v3 重试。"
+        )
     if any(k in low for k in ("risk control", "safety", "sensitive", "policy", "nsfw", "1026", "违禁", "审核", "风控")):
         return (
-            f"❌ 视频任务 #{seq} 未通过上游内容安全/风控审核（{err_text}）。\n"
-            "常见原因：提示词包含版权 IP 角色名/明星名或敏感词，或参考图触发风控。\n"
-            "建议改用外貌服饰等客观视觉描述，更换参考图，或发 /视频模型 2 切换模型重试。"
+            f"❌ 视频任务 #{seq} 未通过上游输入内容安全/风控审核（{err_text}）。\n"
+            "常见原因：提示词包含版权 IP 角色名/明星名/敏感词，或参考图触发风控。\n"
+            "建议改用原创外观描述、更换参考图，或发 /导演 <想法> 由独立导演自动原创重构并选用合适模型。"
         )
     return f"❌ 视频任务 #{seq} 生成失败：{err_text}"
 
@@ -229,8 +237,8 @@ def format_generation_failure_hint(seq: int, err_text: str) -> str:
 @register(
     "astrbot_plugin_magpie_video",
     "x1BF52",
-    "Magpie / OpenAI /v1/videos 视频导演与生成插件（纯主动无超时推送、编剧分镜 Skill、精准 FunctionTool）",
-    "3.0.0",
+    "Magpie / OpenAI /v1/videos 独立导演与视频生成插件（零上下文 /导演 指令、自主编剧定参、纯主动无超时推送、QQ 官方 Bot）",
+    "3.1.0",
     "https://github.com/x1BF52/astrbot_plugin_magpie_video",
 )
 class MagpieVideoPlugin(Star):
@@ -555,10 +563,10 @@ class MagpieVideoPlugin(Star):
             if recent_tasks_line:
                 lines.append(f"- {recent_tasks_line}")
             lines.append(
-                "- 导演法则: (1) 用户要求先写剧本/分镜时先输出中文微剧本与分镜表再按需开拍；"
-                "(2) 写 prompt 遵循「欲望+阻力+空间站位+三物理细节+动机运镜+声景」，禁用 cinematic/epic 等空词，推荐英文镜头描写（中文对白保留原文）；"
-                "(3) 版权 IP 角色名/明星名一律改写为外貌服饰视觉描述防风控；"
-                "(4) generate_video 返回 ok=true 后简短回报编号与实际参数，严禁重复调用。"
+                "- 自主导演法则: (1) 用户未指定时长/画幅/模型时，按剧本自主决策：单镜5-6s/二段8-10s/多镜短片12-15s；大场景16:9/天降纵深或单人近景9:16；多镜头快切或奇幻动作优先选 model='kling'，单镜细腻声景选 model='minimax'；"
+                "(2) 写 prompt 必须精确到逐秒时间轴（0-3s/3-6s...）、前中后景画面布局、起点到终点镜头轨迹与音效；用户未给台词时可主动创作1-2句凝练原创台词并标明说话秒段与语气（每3秒<=8字）；"
+                "(3) 双层防风控：既不直写版权IP/明星名（防1026），也不做1:1撞脸外貌翻译与烈性爆炸描写（防1027输出审核），改为原创神化/艺术化造型与光尘奇观；"
+                "(4) generate_video 返回 ok=true 后简明回报编号、生效参数与逐秒分镜/台词摘要，严禁重复调用。"
             )
             block = "\n".join(lines)
 
@@ -839,6 +847,7 @@ class MagpieVideoPlugin(Star):
         use_images: bool = True,
         use_context_images: bool = False,
         extra_reference_images: list[str] | None = None,
+        precollected_images: list[str] | None = None,
     ) -> tuple[VideoTaskRecord, bool]:
         """Validate, resolve parameters, and submit immediately if a slot is free (else queue).
 
@@ -862,12 +871,15 @@ class MagpieVideoPlugin(Star):
         resolved_seconds = self._resolve_seconds(seconds, resolved_model)
         resolved_size = self._resolve_size(size)
 
-        images = await self._collect_images(
-            event,
-            use_images=use_images,
-            use_context_images=use_context_images,
-            extra_reference_images=extra_reference_images,
-        )
+        if precollected_images is not None:
+            images = list(precollected_images)[:4]
+        else:
+            images = await self._collect_images(
+                event,
+                use_images=use_images,
+                use_context_images=use_context_images,
+                extra_reference_images=extra_reference_images,
+            )
 
         umo = str(getattr(event, "unified_msg_origin", "") or "")
         session_key = self._session_key(event)
@@ -989,6 +1001,107 @@ class MagpieVideoPlugin(Star):
     # ------------------------------------------------------------------
     # Commands
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _plain_no_md(event: AstrMessageEvent, text: str) -> Any:
+        res = event.plain_result(text)
+        if hasattr(res, "use_markdown_"):
+            res.use_markdown_ = False
+        return res
+
+    async def _execute_director_command(self, event: AstrMessageEvent, *, dry_run: bool) -> str:
+        """Shared logic for isolated zero-context /导演 and /剧本 commands."""
+        presets = self._get_presets()
+        idea, locked_seconds, locked_size, locked_model, preset, use_recent = parse_video_command_args(
+            event.message_str, known_presets=presets
+        )
+        if not idea:
+            idea = extract_quoted_text(event)
+        if not idea:
+            cmd_label = "/剧本" if dry_run else "/导演"
+            return (
+                f"用法：{cmd_label} [可选锁定: 预设名 / 12s / 9:16 / --model kling / --recent] <你的创意想法>\n"
+                f"示例：{cmd_label} 远古巨神在黄昏山巅打响指，天空裂开掉下黄金巨蟒\n"
+                "说明：开启独立零上下文导演会话（不受群聊历史与人设干扰），自主决定最合适的模型、时长、画幅、逐秒画面布局、镜头走向与原创台词。"
+            )
+
+        images = await self._collect_images(
+            event,
+            use_images=True,
+            use_context_images=use_recent,
+        )
+        umo = str(getattr(event, "unified_msg_origin", "") or self._session_key(event))
+        preset_content = presets.get(preset, "") if preset else None
+
+        bp = await run_isolated_director(
+            self.context,
+            umo=umo,
+            idea=idea,
+            available_models=self._available_models(),
+            default_model=self._resolve_model(None),
+            presets=presets,
+            director_provider_id=str(self.config.get("director_provider_id", "")),
+            locked_model=locked_model,
+            locked_seconds=locked_seconds,
+            locked_size=locked_size,
+            preset_name=preset,
+            preset_content=preset_content,
+            image_urls=images,
+        )
+
+        resolved_model = self._resolve_model(bp.model)
+        resolved_seconds = self._resolve_seconds(bp.seconds, resolved_model)
+        resolved_size = self._resolve_size(bp.size)
+
+        if dry_run:
+            return format_director_card(
+                bp,
+                resolved_model=resolved_model,
+                resolved_seconds=resolved_seconds,
+                resolved_size=resolved_size,
+                image_count=len(images),
+                dry_run=True,
+            )
+
+        rec, submitted_now = await self.submit_video_job(
+            event,
+            prompt=bp.prompt,
+            seconds=resolved_seconds,
+            size=resolved_size,
+            model=resolved_model,
+            preset=None,  # Director LLM already incorporated preset guidance into prompt
+            precollected_images=images,
+        )
+        return format_director_card(
+            bp,
+            resolved_model=rec.model,
+            resolved_seconds=rec.seconds,
+            resolved_size=rec.size,
+            task_seq=rec.seq,
+            submitted_now=submitted_now,
+            image_count=rec.image_count,
+            dry_run=False,
+        )
+
+    @filter.command("director", alias={"导演", "拍片", "ai视频", "video_ai"})
+    async def cmd_director(self, event: AstrMessageEvent):
+        """独立零上下文 AI 导演：自主编剧、定参、分镜并直接开拍"""
+        try:
+            text = await self._execute_director_command(event, dry_run=False)
+        except Exception as exc:
+            logger.error("[magpie_video] /导演 指令失败: %s", exc, exc_info=True)
+            text = f"❌ 独立导演执行失败：{exc}"
+        yield self._plain_no_md(event, text)
+
+    @filter.command("video_script", alias={"剧本", "分镜"})
+    async def cmd_video_script(self, event: AstrMessageEvent):
+        """独立零上下文 AI 编剧：仅输出完整剧本、分镜与定参方案（不提交生成）"""
+        try:
+            text = await self._execute_director_command(event, dry_run=True)
+        except Exception as exc:
+            logger.error("[magpie_video] /剧本 指令失败: %s", exc, exc_info=True)
+            text = f"❌ 独立编剧执行失败：{exc}"
+        yield self._plain_no_md(event, text)
 
     @filter.command("video", alias={"视频", "生成视频"})
     async def cmd_video(self, event: AstrMessageEvent):
