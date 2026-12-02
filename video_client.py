@@ -1,4 +1,12 @@
-"""Async client for OpenAI-compatible /v1/videos API (Magpie gateway)."""
+"""Async client for OpenAI-compatible /v1/videos API (Magpie gateway).
+
+Features:
+- Multi-key round-robin rotation + optional HTTP proxy + verify_ssl toggle.
+- Automatic retry on transient 429 rate-limits during task submission.
+- Adaptive no-timeout background polling (waits until remote reaches a terminal
+  state by default, gently backing off on 429 and transient network glitches).
+- Atomic MP4 download to persistent file or temporary file.
+"""
 
 from __future__ import annotations
 
@@ -29,11 +37,7 @@ class VideoAPIError(Exception):
 
 
 class VideoRateLimitError(VideoAPIError):
-    """Transient 429 rate-limit error while polling/submitting."""
-
-
-class VideoTimeoutError(VideoAPIError):
-    """Video generation exceeded max_wait_seconds (can be retrieved later via video_id)."""
+    """Transient 429 rate-limit error while submitting or polling."""
 
 
 class VideoGenerationFailedError(VideoAPIError):
@@ -125,7 +129,7 @@ def _extract_error_message(body_text: str) -> str:
 
 
 class MagpieVideoClient:
-    """Async client for Magpie /v1/videos endpoints with multi-key rotation and gentle 429-aware polling."""
+    """Async client for Magpie /v1/videos endpoints with gentle 429-aware polling."""
 
     def __init__(
         self,
@@ -134,7 +138,7 @@ class MagpieVideoClient:
         verify_ssl: bool = True,
         proxy: str = "",
         request_timeout: float = 60.0,
-        download_timeout: float = 120.0,
+        download_timeout: float = 180.0,
     ) -> None:
         self.videos_url = normalize_videos_base_url(api_base)
         self.api_keys = parse_api_keys(api_key)
@@ -171,8 +175,9 @@ class MagpieVideoClient:
         size: str | None = None,
         input_reference: str | None = None,
         reference_images: list[str] | None = None,
+        max_submit_retries: int = 3,
     ) -> tuple[VideoJob, str]:
-        """Submit video generation task. Returns (VideoJob, used_api_key)."""
+        """Submit video generation task with transient 429 retry. Returns (VideoJob, used_api_key)."""
         payload: dict[str, Any] = {
             "model": model,
             "prompt": prompt,
@@ -186,44 +191,68 @@ class MagpieVideoClient:
         if reference_images:
             payload["reference_images"] = reference_images
 
-        used_key = self._pick_key()
-        timeout = aiohttp.ClientTimeout(total=self.request_timeout)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(
-                self.videos_url,
-                headers=self._headers(api_key=used_key, json_body=True),
-                json=payload,
-                ssl=self._ssl_param(),
-                proxy=self.proxy,
-            ) as resp:
-                text = await resp.text()
-                if _is_rate_limited(resp.status, text):
-                    raise VideoRateLimitError(
-                        f"上游限流 (429): {_extract_error_message(text)}",
-                        status=resp.status,
-                    )
-                if resp.status >= 400:
-                    raise VideoAPIError(
-                        f"创建视频任务失败 (HTTP {resp.status}): {_extract_error_message(text)}",
-                        status=resp.status,
-                    )
-                try:
-                    data = json.loads(text)
-                except json.JSONDecodeError as exc:
-                    raise VideoAPIError(f"网关返回非 JSON 响应: {text[:200]}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(max(1, max_submit_retries)):
+            used_key = self._pick_key()
+            timeout = aiohttp.ClientTimeout(total=self.request_timeout)
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.post(
+                        self.videos_url,
+                        headers=self._headers(api_key=used_key, json_body=True),
+                        json=payload,
+                        ssl=self._ssl_param(),
+                        proxy=self.proxy,
+                    ) as resp:
+                        text = await resp.text()
+                        if _is_rate_limited(resp.status, text):
+                            last_exc = VideoRateLimitError(
+                                f"上游限流 (429): {_extract_error_message(text)}",
+                                status=resp.status,
+                            )
+                            if attempt + 1 < max_submit_retries:
+                                delay = 6.0 * (attempt + 1)
+                                logger.warning(
+                                    "[magpie_video] 提交触发 429 (%d/%d)，%.0fs 后重试: %s",
+                                    attempt + 1,
+                                    max_submit_retries,
+                                    delay,
+                                    last_exc,
+                                )
+                                await asyncio.sleep(delay)
+                                continue
+                            raise last_exc
+                        if resp.status >= 400:
+                            raise VideoAPIError(
+                                f"创建视频任务失败 (HTTP {resp.status}): {_extract_error_message(text)}",
+                                status=resp.status,
+                            )
+                        try:
+                            data = json.loads(text)
+                        except json.JSONDecodeError as exc:
+                            raise VideoAPIError(f"网关返回非 JSON 响应: {text[:200]}") from exc
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                last_exc = VideoAPIError(f"提交视频任务网络异常: {exc}")
+                if attempt + 1 < max_submit_retries:
+                    await asyncio.sleep(4.0 * (attempt + 1))
+                    continue
+                raise last_exc from exc
 
-        video_id = str(data.get("id") or "").strip()
-        if not video_id:
-            raise VideoAPIError(f"响应缺少视频任务 ID: {text[:200]}")
+            video_id = str(data.get("id") or "").strip()
+            if not video_id:
+                raise VideoAPIError(f"响应缺少视频任务 ID: {text[:200]}")
 
-        job = VideoJob(
-            video_id=video_id,
-            model=str(data.get("model") or model),
-            status=str(data.get("status") or "queued").lower(),
-            progress=int(data.get("progress") or 0),
-            raw=data,
-        )
-        return job, used_key
+            job = VideoJob(
+                video_id=video_id,
+                model=str(data.get("model") or model),
+                status=str(data.get("status") or "queued").lower(),
+                progress=int(data.get("progress") or 0),
+                raw=data,
+            )
+            return job, used_key
+
+        assert last_exc is not None
+        raise last_exc
 
     async def get_video(self, video_id: str, *, api_key: str = "") -> VideoJob:
         url = f"{self.videos_url}/{video_id}"
@@ -269,60 +298,60 @@ class MagpieVideoClient:
         video_id: str,
         *,
         api_key: str = "",
-        initial_delay: float = 25.0,
+        initial_delay: float = 20.0,
         poll_interval: float = 12.0,
         rate_limit_backoff: float = 15.0,
-        max_wait_seconds: float = 600.0,
+        max_consecutive_net_errors: int = 8,
         on_progress: Callable[[VideoJob], None] | None = None,
     ) -> VideoJob:
-        start = time.monotonic()
-        deadline = start + max(10.0, max_wait_seconds)
+        """Poll until the remote video reaches a terminal status (no artificial timeout).
 
+        Uses adaptive intervals so long renders never hammer the upstream gateway:
+        - 0..3 min: `poll_interval` (default 12s)
+        - 3..8 min: `max(poll_interval, 20s)`
+        - 8+ min:   `max(poll_interval, 30s)`
+        """
+        started_at = time.monotonic()
         if initial_delay > 0:
-            sleep_for = min(initial_delay, max(0.0, deadline - time.monotonic()))
-            if sleep_for > 0:
-                await asyncio.sleep(sleep_for)
+            await asyncio.sleep(initial_delay)
 
         consecutive_net_errors = 0
+        consecutive_429 = 0
+
         while True:
             try:
                 job = await self.get_video(video_id, api_key=api_key)
                 consecutive_net_errors = 0
+                consecutive_429 = 0
             except VideoRateLimitError as exc:
+                consecutive_429 += 1
+                delay = min(45.0, max(5.0, rate_limit_backoff) + 5.0 * (consecutive_429 - 1))
                 logger.warning(
-                    "[magpie_video] 轮询 %s 遇到限流，退避 %.0fs: %s",
+                    "[magpie_video] 轮询 %s 触发限流 (#%d)，退避 %.0fs 后继续: %s",
                     video_id,
-                    rate_limit_backoff,
+                    consecutive_429,
+                    delay,
                     exc,
                 )
-                remaining = deadline - time.monotonic()
-                if remaining <= 3:
-                    raise VideoTimeoutError(
-                        f"等待视频超时（持续限流），任务 ID: {video_id}",
-                        video_id=video_id,
-                    ) from exc
-                await asyncio.sleep(min(rate_limit_backoff, remaining))
+                await asyncio.sleep(delay)
                 continue
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 consecutive_net_errors += 1
+                delay = min(30.0, 5.0 * consecutive_net_errors)
                 logger.warning(
-                    "[magpie_video] 轮询 %s 网络抖动 (%d/3): %s",
+                    "[magpie_video] 轮询 %s 网络抖动 (%d/%d)，%.0fs 后重试: %s",
                     video_id,
                     consecutive_net_errors,
+                    max_consecutive_net_errors,
+                    delay,
                     exc,
                 )
-                if consecutive_net_errors >= 3:
+                if consecutive_net_errors >= max_consecutive_net_errors:
                     raise VideoAPIError(
-                        f"轮询网络连续失败: {exc}",
+                        f"轮询网络连续失败 ({consecutive_net_errors} 次): {exc}",
                         video_id=video_id,
                     ) from exc
-                remaining = deadline - time.monotonic()
-                if remaining <= 3:
-                    raise VideoTimeoutError(
-                        f"等待视频超时，任务 ID: {video_id}",
-                        video_id=video_id,
-                    ) from exc
-                await asyncio.sleep(min(poll_interval, remaining))
+                await asyncio.sleep(delay)
                 continue
 
             if on_progress is not None:
@@ -347,13 +376,15 @@ class MagpieVideoClient:
                     video_id=video_id,
                 )
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 3:
-                raise VideoTimeoutError(
-                    f"视频仍在云端生成中（当前进度 {job.progress}%），已达本次等待上限，任务 ID: {video_id}",
-                    video_id=video_id,
-                )
-            await asyncio.sleep(min(max(3.0, poll_interval), remaining))
+            elapsed = time.monotonic() - started_at
+            base_interval = max(4.0, poll_interval)
+            if elapsed >= 480:
+                sleep_for = max(base_interval, 30.0)
+            elif elapsed >= 180:
+                sleep_for = max(base_interval, 20.0)
+            else:
+                sleep_for = base_interval
+            await asyncio.sleep(sleep_for)
 
     async def download_video(
         self,

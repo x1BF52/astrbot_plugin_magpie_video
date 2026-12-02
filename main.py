@@ -1,14 +1,17 @@
-"""AstrBot plugin: Magpie / OpenAI-compatible /v1/videos video generation (v2).
+"""AstrBot plugin: Magpie / OpenAI-compatible /v1/videos video generation (v3.0.0).
 
-Highlights:
-- Bundled AstrBot Skill (skills/magpie-video-generation/SKILL.md) + optional ephemeral
-  LLM context injection for reliable natural-language tool invocation.
-- Two LLM tools: generate_video & manage_video_tasks (list/status/cancel/fetch).
-- Bounded recent conversation image cache ("animate the image I just sent").
-- Task queue, short sequence numbers (#1/#2), persistence, cancellation, model switching,
-  and reusable style/camera presets.
-- Native QQ Official Bot MP4 upload (Video.fromFileSystem) with 429 backoff polling
-  and QQ-Markdown-safe user messages.
+Architecture highlights:
+- Proper FunctionTool[AstrAgentContext] subclasses with Draft 2020-12 JSON Schema,
+  tolerant parameter coercion, and structured JSON parameter feedback.
+- Bundled AstrBot Skill (skills/magpie-video-generation/SKILL.md + screenplay/Kling/MiniMax
+  references) PLUS a built-in `get_video_script_guide` tool so the LLM never fails with
+  "SKILL.md not found" regardless of sandbox sync or filesystem permissions.
+- Pure proactive background delivery (`context.send_message`) with adaptive no-timeout
+  polling (waits until remote job reaches completed/failed, never emits spurious timeouts).
+- Immediate remote submission when concurrency permits (fast parameter/auth feedback and
+  real `video_id` returned directly in tool JSON), with seamless queuing under burst load.
+- Bounded per-(session, sender) recent image cache, task persistence, model switcher,
+  and style/camera presets.
 """
 
 from __future__ import annotations
@@ -25,25 +28,40 @@ from astrbot.api.message_components import Image, Plain, Reply, Video
 from astrbot.api.star import Context, Star, StarTools, register
 
 from .context_image_cache import RecentContextImageCache
+from .llm_tools import (
+    GenerateVideoTool,
+    GetVideoScriptGuideTool,
+    ManageVideoTasksTool,
+    normalize_size,
+    sync_tool_schemas,
+)
 from .task_manager import ACTIVE_STATUSES, VideoTaskManager, VideoTaskRecord
 from .video_client import (
     MagpieVideoClient,
     VideoAPIError,
     VideoGenerationFailedError,
     VideoJob,
-    VideoTimeoutError,
     b64_to_data_url,
     normalize_videos_base_url,
     parse_api_keys,
 )
 
-_SIZE_RE = re.compile(r"^(?:\d{1,2}:\d{1,2}|\d{3,4}[xX]\d{3,4})$")
-_SECONDS_RE = re.compile(r"^(\d{1,2})(?:s|S|秒)$")
+_SIZE_TOKEN_RE = re.compile(r"^(?:\d{1,2}[:：]\d{1,2}|\d{3,4}[xX×]\d{3,4}|横屏|竖屏|方形|480p|720p|1080p)$", re.IGNORECASE)
+_SECONDS_TOKEN_RE = re.compile(r"^(\d{1,2})(?:s|S|秒)$")
 _CMD_PREFIX_RE = re.compile(
     r"^[!/／]?(?:video_tasks|video_cancel|video_get|video_models|video_presets|video|"
     r"视频任务|视频取消|取视频|视频模型|视频预设|生成视频|视频)(?:\s+|$)",
     re.IGNORECASE,
 )
+
+_MODEL_ALIAS_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "可灵": ("kling",),
+    "海螺": ("minimax", "h3"),
+    "hailuo": ("minimax", "h3"),
+    "h3": ("minimax", "h3"),
+    "minimax": ("minimax",),
+    "kling": ("kling",),
+}
 
 
 def parse_presets_config(raw: Any) -> dict[str, str]:
@@ -86,7 +104,7 @@ def parse_video_command_args(
     raw_text: str,
     known_presets: dict[str, str] | None = None,
 ) -> tuple[str, int | None, str | None, str | None, str | None, bool]:
-    """Parse inline options from /video command text.
+    """Parse inline options from /视频 command text.
 
     Returns: (prompt, seconds, size, model, preset, use_recent_cache)
     """
@@ -147,23 +165,23 @@ def parse_video_command_args(
             except ValueError:
                 pass
         if parsing_flags and tok in ("--size", "-s") and i + 1 < len(tokens):
-            size = tokens[i + 1]
+            size = normalize_size(tokens[i + 1])
             i += 2
             continue
         if parsing_flags and tok.startswith("--size="):
-            size = tok.split("=", 1)[1]
+            size = normalize_size(tok.split("=", 1)[1])
             i += 1
             continue
 
-        # Leading shorthand tokens before prompt text (e.g. "电影感 5s 9:16 prompt...")
+        # Leading shorthand tokens before prompt text (e.g. "电影叙事 5s 9:16 prompt...")
         if parsing_flags and not prompt_parts:
-            sec_m = _SECONDS_RE.match(tok)
+            sec_m = _SECONDS_TOKEN_RE.match(tok)
             if sec_m and seconds is None:
                 seconds = int(sec_m.group(1))
                 i += 1
                 continue
-            if _SIZE_RE.match(tok) and size is None:
-                size = tok.lower()
+            if _SIZE_TOKEN_RE.match(tok) and size is None:
+                size = normalize_size(tok)
                 i += 1
                 continue
             if preset is None and tok.lower() in preset_lookup:
@@ -199,10 +217,11 @@ def extract_quoted_text(event: AstrMessageEvent, max_chars: int = 1000) -> str:
 def format_generation_failure_hint(seq: int, err_text: str) -> str:
     """Provide clear, actionable Chinese feedback for terminal generation failures."""
     low = err_text.lower()
-    if any(k in low for k in ("risk control", "safety", "sensitive", "policy", "nsfw", "违禁", "审核", "风控")):
+    if any(k in low for k in ("risk control", "safety", "sensitive", "policy", "nsfw", "1026", "违禁", "审核", "风控")):
         return (
             f"❌ 视频任务 #{seq} 未通过上游内容安全/风控审核（{err_text}）。\n"
-            "建议调整画面描述词、更换参考图，或发送 /视频模型 2 切换模型后重试。"
+            "常见原因：提示词包含版权 IP 角色名/明星名或敏感词，或参考图触发风控。\n"
+            "建议改用外貌服饰等客观视觉描述，更换参考图，或发 /视频模型 2 切换模型重试。"
         )
     return f"❌ 视频任务 #{seq} 生成失败：{err_text}"
 
@@ -210,8 +229,8 @@ def format_generation_failure_hint(seq: int, err_text: str) -> str:
 @register(
     "astrbot_plugin_magpie_video",
     "x1BF52",
-    "接入 Magpie / OpenAI /v1/videos 视频生成（自带 Skill、自然语言工具、图片缓存、任务队列与 QQ 官方 Bot）",
-    "2.0.1",
+    "Magpie / OpenAI /v1/videos 视频导演与生成插件（纯主动无超时推送、编剧分镜 Skill、精准 FunctionTool）",
+    "3.0.0",
     "https://github.com/x1BF52/astrbot_plugin_magpie_video",
 )
 class MagpieVideoPlugin(Star):
@@ -238,6 +257,53 @@ class MagpieVideoPlugin(Star):
         )
         self._client = self._build_client()
 
+        self._generate_tool: GenerateVideoTool | None = None
+        self._registered_tool_names: list[str] = []
+        self._register_llm_tools()
+
+    # ------------------------------------------------------------------
+    # Tool registration
+    # ------------------------------------------------------------------
+
+    def _register_llm_tools(self) -> None:
+        if not bool(self.config.get("enable_llm_tool", True)):
+            return
+        add_tools = getattr(self.context, "add_llm_tools", None)
+        if not callable(add_tools):
+            logger.warning("[magpie_video] 当前 AstrBot Context 缺少 add_llm_tools，跳过工具注册。")
+            return
+
+        gen_tool = GenerateVideoTool(plugin=self)
+        sync_tool_schemas(self, gen_tool)
+        manage_tool = ManageVideoTasksTool(plugin=self)
+        guide_tool = GetVideoScriptGuideTool(plugin=self)
+
+        self._generate_tool = gen_tool
+        tools = [gen_tool, manage_tool, guide_tool]
+        add_tools(*tools)
+        self._registered_tool_names = [t.name for t in tools]
+        logger.info("[magpie_video] 已注册 LLM 工具: %s", ", ".join(self._registered_tool_names))
+
+    def _refresh_tool_schemas(self) -> None:
+        if self._generate_tool is not None:
+            sync_tool_schemas(self, self._generate_tool)
+
+    def _unregister_llm_tools(self) -> None:
+        pm = getattr(self.context, "provider_manager", None)
+        llm_tools = getattr(pm, "llm_tools", None)
+        remove_func = getattr(llm_tools, "remove_func", None)
+        if callable(remove_func):
+            for name in self._registered_tool_names:
+                try:
+                    remove_func(name)
+                except Exception:
+                    pass
+        self._registered_tool_names.clear()
+
+    # ------------------------------------------------------------------
+    # Client & config helpers
+    # ------------------------------------------------------------------
+
     def _build_client(self) -> MagpieVideoClient:
         return MagpieVideoClient(
             api_base=str(self.config.get("api_base", "http://127.0.0.1:3426")),
@@ -247,7 +313,6 @@ class MagpieVideoPlugin(Star):
         )
 
     def _get_client(self) -> MagpieVideoClient:
-        """Return client, rebuilding if gateway settings changed in WebUI."""
         desired_base = str(self.config.get("api_base", "http://127.0.0.1:3426"))
         desired_ssl = bool(self.config.get("verify_ssl", True))
         desired_proxy = str(self.config.get("proxy", "")).strip() or None
@@ -286,28 +351,52 @@ class MagpieVideoPlugin(Star):
         if not requested or not requested.strip():
             return default_m
         req = requested.strip()
+        req_low = req.lower()
         models = self._available_models()
+
+        # Numeric index selection ("1", "2", ...)
         if req.isdigit():
             idx = int(req) - 1
             if 0 <= idx < len(models):
                 return models[idx]
+
+        # Exact match
         for m in models:
-            if m.lower() == req.lower():
+            if m.lower() == req_low:
                 return m
+
+        # Substring match
         for m in models:
-            if req.lower() in m.lower():
+            if req_low in m.lower():
                 return m
+
+        # Chinese / friendly alias match
+        for alias, needles in _MODEL_ALIAS_KEYWORDS.items():
+            if alias in req_low:
+                for m in models:
+                    m_low = m.lower()
+                    if any(n in m_low for n in needles):
+                        return m
+
         return req
 
-    def _resolve_seconds(self, seconds: int | None) -> int:
+    def _resolve_seconds(self, seconds: int | None, model: str) -> int:
         if seconds is None or seconds <= 0:
             seconds = int(self.config.get("default_seconds", 5))
-        return max(1, min(15, int(seconds)))
+        val = int(seconds)
+        m_low = (model or "").lower()
+        if "minimax" in m_low:
+            min_s = 4
+        elif "kling" in m_low:
+            min_s = 3
+        else:
+            min_s = 1
+        return max(min_s, min(15, val))
 
     def _resolve_size(self, size: str | None) -> str:
-        val = (size or "").strip()
+        val = normalize_size(size)
         if not val:
-            val = str(self.config.get("default_size", "16:9")).strip()
+            val = normalize_size(self.config.get("default_size", "16:9"))
         return val or "16:9"
 
     def _get_presets(self) -> dict[str, str]:
@@ -320,7 +409,7 @@ class MagpieVideoPlugin(Star):
         target = preset_name.strip().lower()
         for name, content in presets.items():
             if name.lower() == target:
-                merged = f"{prompt}, {content}" if prompt else content
+                merged = f"{prompt}. {content}" if prompt else content
                 return merged, name
         return prompt, ""
 
@@ -341,6 +430,10 @@ class MagpieVideoPlugin(Star):
     def _image_cache_key(self, event: AstrMessageEvent) -> str:
         return f"{self._session_key(event)}::{self._sender_id(event)}"
 
+    # ------------------------------------------------------------------
+    # Image extraction & context caching
+    # ------------------------------------------------------------------
+
     @staticmethod
     async def _images_to_data_urls(components: list[Image], limit: int = 4) -> list[str]:
         data_urls: list[str] = []
@@ -358,7 +451,6 @@ class MagpieVideoPlugin(Star):
         return data_urls
 
     async def _extract_direct_images(self, event: AstrMessageEvent) -> list[str]:
-        """Extract only directly attached images (excluding Reply chains)."""
         msg_chain = getattr(getattr(event, "message_obj", None), "message", None) or []
         direct = [seg for seg in msg_chain if isinstance(seg, Image)]
         if not direct:
@@ -371,10 +463,10 @@ class MagpieVideoPlugin(Star):
         *,
         use_images: bool = True,
         use_context_images: bool = False,
+        extra_reference_images: list[str] | None = None,
     ) -> list[str]:
-        """Collect images with priority: direct attachment > quoted reply > recent cache."""
-        if not use_images and not use_context_images:
-            return []
+        """Collect images with priority: direct > quoted reply > recent cache > explicit URLs."""
+        collected: list[str] = []
 
         if use_images:
             msg_chain = getattr(getattr(event, "message_obj", None), "message", None) or []
@@ -389,12 +481,26 @@ class MagpieVideoPlugin(Star):
                             quoted_imgs.append(sub)
             chosen = direct_imgs + quoted_imgs
             if chosen:
-                return await self._images_to_data_urls(chosen)
+                collected.extend(await self._images_to_data_urls(chosen))
 
-        if use_context_images:
-            return self.context_image_cache.get(self._image_cache_key(event))
+        if not collected and use_context_images:
+            collected.extend(self.context_image_cache.get(self._image_cache_key(event)))
 
-        return []
+        for ref in extra_reference_images or []:
+            s = ref.strip()
+            if s.startswith(("http://", "https://", "data:")):
+                collected.append(s)
+
+        # Deduplicate while preserving order, max 4 images
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for item in collected:
+            if item not in seen:
+                seen.add(item)
+                deduped.append(item)
+            if len(deduped) >= 4:
+                break
+        return deduped
 
     @filter.on_llm_request(priority=230000)
     async def cache_recent_user_images(self, event: AstrMessageEvent, req: Any) -> None:
@@ -420,43 +526,52 @@ class MagpieVideoPlugin(Star):
 
     @filter.on_llm_request(priority=-20)
     async def inject_video_skill_context(self, event: AstrMessageEvent, req: Any) -> None:
-        """Inject lightweight ephemeral video skill guidance & recent task context."""
+        """Ephemerally inject director guidance, guide-tool hint, presets, and recent task status."""
         if not bool(self.config.get("enable_llm_tool", True)):
             return
         if not bool(self.config.get("inject_llm_skill_prompt", True)):
             return
+        try:
+            models = self._available_models()
+            default_m = self._resolve_model(None)
+            presets = self._get_presets()
+            session_key = self._session_key(event)
+            recent_tasks_line = self.task_manager.format_ephemeral_llm_context(session_key)
+            cached_imgs = self.context_image_cache.get(self._image_cache_key(event))
 
-        models = self._available_models()
-        default_m = self._resolve_model(None)
-        presets = self._get_presets()
-        session_key = self._session_key(event)
-        recent_tasks = self.task_manager.format_ephemeral_llm_context(session_key, limit=3)
-        cached_imgs = self.context_image_cache.get(self._image_cache_key(event))
-
-        lines = [
-            "\n[Magpie 视频生成能力]",
-            "- 可用工具: generate_video（文生/图生视频，异步完成后自动推送MP4）、manage_video_tasks（查询/取消/补发任务）。",
-            f"- 默认模型: {default_m}（可选: {', '.join(models)}）；默认 {self._resolve_seconds(None)}s / {self._resolve_size(None)}。",
-        ]
-        if presets:
-            lines.append(f"- 可用视频预设: {', '.join(presets.keys())}。")
-        if cached_imgs:
+            lines = [
+                "\n[Magpie 视频导演与生成能力]",
+                "- 可用工具: generate_video（提交视频生成）、manage_video_tasks（查询/取消/补发）、get_video_script_guide（读取内置编剧分镜与 Kling v3 / MiniMax H3 语法手册）。",
+                "- 重要: 若文件系统无法读取 SKILL.md，请直接调用 get_video_script_guide 工具获取完整手册，不要回复用户找不到 SKILL.md。",
+                f"- 当前默认模型: {default_m}；可选模型: {', '.join(models)}",
+                f"- 默认参数: {self._resolve_seconds(None, default_m)}s · {self._resolve_size(None)}；发送模式: 纯主动后台推送（无超时中断）。",
+            ]
+            if presets:
+                lines.append(f"- 可用风格预设: {', '.join(presets.keys())}")
+            if cached_imgs:
+                lines.append(
+                    f"- 本用户近期缓存图片: {len(cached_imgs)} 张（用户提到“刚才那张图/上面那张”时传 use_context_images=true）。"
+                )
+            if recent_tasks_line:
+                lines.append(f"- {recent_tasks_line}")
             lines.append(
-                f"- 当前用户近期缓存有 {len(cached_imgs)} 张图片；若用户说“把刚才那张图动起来”，请设 use_context_images=true。"
+                "- 导演法则: (1) 用户要求先写剧本/分镜时先输出中文微剧本与分镜表再按需开拍；"
+                "(2) 写 prompt 遵循「欲望+阻力+空间站位+三物理细节+动机运镜+声景」，禁用 cinematic/epic 等空词，推荐英文镜头描写（中文对白保留原文）；"
+                "(3) 版权 IP 角色名/明星名一律改写为外貌服饰视觉描述防风控；"
+                "(4) generate_video 返回 ok=true 后简短回报编号与实际参数，严禁重复调用。"
             )
-        if recent_tasks:
-            lines.append(f"- {recent_tasks}")
-        lines.append(
-            "- 调用要点: 将口语扩写为「主体场景+1~2个连贯动作+镜头运镜+光影」；遇版权IP角色名或明星名（如灭霸、钢铁侠等）勿直写专有名词，改写为外貌服饰等视觉描述以通过风控；提交后简短告知等待，切勿重复调用 generate_video。"
-        )
-        block = "\n".join(lines)
+            block = "\n".join(lines)
 
-        current_sys = getattr(req, "system_prompt", None)
-        if isinstance(current_sys, str):
-            if "[Magpie 视频生成能力]" not in current_sys:
-                req.system_prompt = (current_sys + "\n" + block).strip()
-        elif hasattr(req, "system_prompt"):
-            req.system_prompt = block
+            sys_prompt = getattr(req, "system_prompt", None)
+            if isinstance(sys_prompt, str):
+                if "[Magpie 视频导演与生成能力]" not in sys_prompt:
+                    req.system_prompt = f"{sys_prompt}\n{block}" if sys_prompt else block
+        except Exception as exc:
+            logger.debug("[magpie_video] 注入视频上下文时忽略异常: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Pure proactive delivery & local MP4 persistence
+    # ------------------------------------------------------------------
 
     def _prune_persisted_videos(self) -> None:
         limit = max(1, int(self.config.get("persist_video_limit", 20)))
@@ -473,37 +588,74 @@ class MagpieVideoPlugin(Star):
             except OSError:
                 pass
 
-    async def _send_chain_with_proactive_fallback(
+    async def _deliver_chain(
         self,
-        event: AstrMessageEvent,
+        umo: str,
         chain: MessageChain,
+        *,
+        fallback_event: AstrMessageEvent | None = None,
     ) -> None:
-        """Send via event.send first, falling back to proactive context.send_message if needed."""
-        try:
-            await event.send(chain)
-        except Exception as send_err:
-            umo = getattr(event, "unified_msg_origin", None)
-            ctx_send = getattr(self.context, "send_message", None)
-            if umo and callable(ctx_send):
-                logger.warning(
-                    "[magpie_video] event.send 失败（%s），尝试通过 context.send_message 主动推送",
-                    send_err,
-                )
-                await ctx_send(umo, chain)
-            else:
+        """Deliver MessageChain via pure proactive `context.send_message` (default) or reply-first."""
+        mode = str(self.config.get("delivery_mode", "proactive")).strip().lower()
+        ctx_send = getattr(self.context, "send_message", None)
+
+        if mode != "reply_first" and umo and callable(ctx_send):
+            try:
+                ok = await ctx_send(umo, chain)
+                if ok is not False:
+                    return
+                logger.warning("[magpie_video] context.send_message 返回 False (umo=%s)，回退 event.send", umo)
+            except Exception as exc:
+                if fallback_event is None:
+                    raise
+                logger.warning("[magpie_video] 主动推送失败 (%s)，尝试回退 event.send", exc)
+
+        if fallback_event is not None:
+            try:
+                await fallback_event.send(chain)
+                return
+            except Exception as send_err:
+                if mode == "reply_first" and umo and callable(ctx_send):
+                    logger.warning("[magpie_video] event.send 失败 (%s)，回退主动推送 context.send_message", send_err)
+                    await ctx_send(umo, chain)
+                    return
                 raise
 
-    async def _download_and_send_video(
+        if umo and callable(ctx_send):
+            await ctx_send(umo, chain)
+            return
+
+        raise RuntimeError("无可用的消息发送通道（缺少 unified_msg_origin 与 event）")
+
+    async def _safe_send_text(
         self,
-        event: AstrMessageEvent,
+        umo: str,
+        text: str,
+        *,
+        fallback_event: AstrMessageEvent | None = None,
+    ) -> None:
+        try:
+            chain = MessageChain([Plain(text)])
+            if hasattr(chain, "use_markdown_"):
+                chain.use_markdown_ = False
+            await self._deliver_chain(umo, chain, fallback_event=fallback_event)
+        except Exception as exc:
+            logger.error("[magpie_video] 发送文本提示失败: %s", exc)
+
+    async def _download_and_deliver_video(
+        self,
         rec: VideoTaskRecord,
         *,
         api_key: str = "",
+        fallback_event: AstrMessageEvent | None = None,
     ) -> None:
-        """Download video (or reuse persisted local copy) and push via Video.fromFileSystem."""
+        """Download completed MP4 (or reuse local cache) and deliver proactively."""
+        umo = rec.umo or (self._session_key(fallback_event) if fallback_event else rec.session_key)
         if rec.has_local_file():
-            await self._send_chain_with_proactive_fallback(
-                event, MessageChain([Video.fromFileSystem(rec.local_path)])
+            await self._deliver_chain(
+                umo,
+                MessageChain([Video.fromFileSystem(rec.local_path)]),
+                fallback_event=fallback_event,
             )
             return
 
@@ -523,8 +675,10 @@ class MagpieVideoPlugin(Star):
             if persist:
                 self.task_manager.update(rec, local_path=file_path)
                 self._prune_persisted_videos()
-            await self._send_chain_with_proactive_fallback(
-                event, MessageChain([Video.fromFileSystem(file_path)])
+            await self._deliver_chain(
+                umo,
+                MessageChain([Video.fromFileSystem(file_path)]),
+                fallback_event=fallback_event,
             )
         finally:
             if not persist and file_path and os.path.exists(file_path):
@@ -533,19 +687,106 @@ class MagpieVideoPlugin(Star):
                 except OSError:
                     pass
 
-    async def _run_video_task(
+    # ------------------------------------------------------------------
+    # Background polling & submission orchestration
+    # ------------------------------------------------------------------
+
+    async def _poll_until_done_and_deliver(
         self,
-        event: AstrMessageEvent,
         rec: VideoTaskRecord,
-        images: list[str],
+        *,
+        api_key: str = "",
+        initial_delay: float | None = None,
+        fallback_event: AstrMessageEvent | None = None,
     ) -> None:
-        """Background worker: wait for concurrency slot -> create -> poll -> send."""
         client = self._get_client()
-        initial_delay = float(self.config.get("initial_poll_delay", 25))
+        init_wait = (
+            float(initial_delay)
+            if initial_delay is not None
+            else float(self.config.get("initial_poll_delay", 20))
+        )
         poll_interval = float(self.config.get("poll_interval", 12))
         backoff = float(self.config.get("rate_limit_backoff", 15))
-        max_wait = float(self.config.get("max_wait_seconds", 600))
+        umo = rec.umo or rec.session_key
 
+        def _on_progress(cur: VideoJob) -> None:
+            if cur.progress != rec.progress:
+                self.task_manager.update(rec, progress=cur.progress)
+
+        try:
+            await client.wait_until_ready(
+                rec.video_id,
+                api_key=api_key,
+                initial_delay=init_wait,
+                poll_interval=poll_interval,
+                rate_limit_backoff=backoff,
+                on_progress=_on_progress,
+            )
+            if rec.status == "cancelled":
+                return
+
+            await self._download_and_deliver_video(
+                rec,
+                api_key=api_key,
+                fallback_event=fallback_event,
+            )
+            self.task_manager.update(rec, status="completed", progress=100, error="")
+            logger.info("[magpie_video] 任务 #%d 主动推送成功 (%s)", rec.seq, rec.video_id)
+        except asyncio.CancelledError:
+            if rec.status in ACTIVE_STATUSES:
+                self.task_manager.update(rec, status="cancelled", error="任务已取消")
+            logger.info("[magpie_video] 任务 #%d 已取消", rec.seq)
+            raise
+        except VideoGenerationFailedError as exc:
+            self.task_manager.update(rec, status="failed", error=str(exc))
+            await self._safe_send_text(
+                umo,
+                format_generation_failure_hint(rec.seq, str(exc)),
+                fallback_event=fallback_event,
+            )
+        except VideoAPIError as exc:
+            self.task_manager.update(rec, status="failed", error=str(exc))
+            retry_tip = f"\n（若云端已完成，可尝试 /取视频 {rec.seq}）" if rec.video_id else ""
+            await self._safe_send_text(
+                umo,
+                f"❌ 视频任务 #{rec.seq} 失败：{exc}{retry_tip}",
+                fallback_event=fallback_event,
+            )
+        except Exception as exc:
+            logger.exception("[magpie_video] 任务 #%d 发生异常: %s", rec.seq, exc)
+            self.task_manager.update(rec, status="failed", error=str(exc))
+            retry_tip = f"\n可尝试重新拉取：/取视频 {rec.seq}" if rec.video_id else ""
+            await self._safe_send_text(
+                umo,
+                f"❌ 视频任务 #{rec.seq} 发送异常：{exc}{retry_tip}",
+                fallback_event=fallback_event,
+            )
+
+    async def _poll_with_held_permit(
+        self,
+        rec: VideoTaskRecord,
+        *,
+        api_key: str,
+        fallback_event: AstrMessageEvent | None,
+    ) -> None:
+        try:
+            await self._poll_until_done_and_deliver(
+                rec,
+                api_key=api_key,
+                fallback_event=fallback_event,
+            )
+        finally:
+            self.task_manager.semaphore.release()
+
+    async def _run_queued_task(
+        self,
+        rec: VideoTaskRecord,
+        images: list[str],
+        *,
+        fallback_event: AstrMessageEvent | None,
+    ) -> None:
+        client = self._get_client()
+        umo = rec.umo or rec.session_key
         try:
             async with self.task_manager.semaphore:
                 if rec.status == "cancelled":
@@ -554,7 +795,6 @@ class MagpieVideoPlugin(Star):
 
                 input_reference = images[0] if len(images) == 1 else None
                 reference_images = images if len(images) > 1 else None
-
                 job, used_key = await client.create_video(
                     prompt=rec.prompt,
                     model=rec.model,
@@ -569,63 +809,25 @@ class MagpieVideoPlugin(Star):
                     model=job.model or rec.model,
                     progress=job.progress,
                 )
-
-                def _on_progress(cur: VideoJob) -> None:
-                    if cur.progress != rec.progress:
-                        self.task_manager.update(rec, progress=cur.progress)
-
-                await client.wait_until_ready(
-                    job.video_id,
+                await self._poll_until_done_and_deliver(
+                    rec,
                     api_key=used_key,
-                    initial_delay=initial_delay,
-                    poll_interval=poll_interval,
-                    rate_limit_backoff=backoff,
-                    max_wait_seconds=max_wait,
-                    on_progress=_on_progress,
+                    fallback_event=fallback_event,
                 )
-
-                if rec.status == "cancelled":
-                    return
-
-                await self._download_and_send_video(event, rec, api_key=used_key)
-                self.task_manager.update(rec, status="completed", progress=100, error="")
-                logger.info("[magpie_video] 任务 #%d 发送成功 (%s)", rec.seq, rec.video_id)
-
         except asyncio.CancelledError:
             if rec.status in ACTIVE_STATUSES:
                 self.task_manager.update(rec, status="cancelled", error="任务已取消")
-            logger.info("[magpie_video] 任务 #%d 已取消", rec.seq)
             raise
-        except VideoGenerationFailedError as exc:
+        except Exception as exc:
+            logger.error("[magpie_video] 队列任务 #%d 提交失败: %s", rec.seq, exc)
             self.task_manager.update(rec, status="failed", error=str(exc))
-            await self._safe_send_text(event, format_generation_failure_hint(rec.seq, str(exc)))
-        except VideoTimeoutError as exc:
-            self.task_manager.update(rec, status="timeout", error=str(exc))
             await self._safe_send_text(
-                event,
-                f"⏳ 视频任务 #{rec.seq} 仍在云端渲染中，已达本次等待上限（模型: {rec.model}）。\n"
-                f"请约 1 分钟后发送：/取视频 {rec.seq}",
+                umo,
+                f"❌ 队列视频任务 #{rec.seq} 提交失败：{exc}",
+                fallback_event=fallback_event,
             )
-        except VideoAPIError as exc:
-            self.task_manager.update(rec, status="failed", error=str(exc))
-            retry_tip = f"\n（若云端已完成，可尝试 /取视频 {rec.seq}）" if rec.video_id else ""
-            await self._safe_send_text(event, f"❌ 视频任务 #{rec.seq} 失败：{exc}{retry_tip}")
-        except Exception as exc:
-            logger.exception("[magpie_video] 任务 #%d 发生异常: %s", rec.seq, exc)
-            self.task_manager.update(rec, status="failed", error=str(exc))
-            retry_tip = f"\n可尝试重新拉取：/取视频 {rec.seq}" if rec.video_id else ""
-            await self._safe_send_text(event, f"❌ 视频任务 #{rec.seq} 发送异常：{exc}{retry_tip}")
 
-    async def _safe_send_text(self, event: AstrMessageEvent, text: str) -> None:
-        try:
-            chain = MessageChain([Plain(text)])
-            if hasattr(chain, "use_markdown_"):
-                chain.use_markdown_ = False
-            await self._send_chain_with_proactive_fallback(event, chain)
-        except Exception as exc:
-            logger.error("[magpie_video] 发送文本提示失败: %s", exc)
-
-    async def _enqueue_video_job(
+    async def submit_video_job(
         self,
         event: AstrMessageEvent,
         *,
@@ -636,7 +838,12 @@ class MagpieVideoPlugin(Star):
         preset: str | None = None,
         use_images: bool = True,
         use_context_images: bool = False,
-    ) -> VideoTaskRecord:
+        extra_reference_images: list[str] | None = None,
+    ) -> tuple[VideoTaskRecord, bool]:
+        """Validate, resolve parameters, and submit immediately if a slot is free (else queue).
+
+        Returns: (VideoTaskRecord, submitted_to_remote_now)
+        """
         self.task_manager.reconfigure(
             max_concurrent=int(self.config.get("max_concurrent_tasks", 2)),
             max_queued=int(self.config.get("max_queued_tasks", 6)),
@@ -652,159 +859,111 @@ class MagpieVideoPlugin(Star):
             raise VideoAPIError("请提供视频画面与动作描述（prompt）。")
 
         resolved_model = self._resolve_model(model)
-        resolved_seconds = self._resolve_seconds(seconds)
+        resolved_seconds = self._resolve_seconds(seconds, resolved_model)
         resolved_size = self._resolve_size(size)
 
         images = await self._collect_images(
             event,
             use_images=use_images,
             use_context_images=use_context_images,
+            extra_reference_images=extra_reference_images,
         )
 
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        session_key = self._session_key(event)
+        sender_id = self._sender_id(event)
+
+        # Fast path: if a concurrency slot is free right now, submit immediately so errors
+        # fail fast and the real video_id is returned directly to the LLM/user.
+        if not self.task_manager.semaphore.locked():
+            await self.task_manager.semaphore.acquire()
+            try:
+                client = self._get_client()
+                input_reference = images[0] if len(images) == 1 else None
+                reference_images = images if len(images) > 1 else None
+                job, used_key = await client.create_video(
+                    prompt=final_prompt,
+                    model=resolved_model,
+                    seconds=resolved_seconds,
+                    size=resolved_size,
+                    input_reference=input_reference,
+                    reference_images=reference_images,
+                )
+            except Exception:
+                self.task_manager.semaphore.release()
+                raise
+
+            rec = self.task_manager.create_record(
+                session_key=session_key,
+                umo=umo,
+                sender_id=sender_id,
+                prompt=final_prompt,
+                model=job.model or resolved_model,
+                seconds=resolved_seconds,
+                size=resolved_size,
+                preset=used_preset,
+                image_count=len(images),
+                status="running",
+                video_id=job.video_id,
+            )
+            task = asyncio.create_task(
+                self._poll_with_held_permit(rec, api_key=used_key, fallback_event=event)
+            )
+            self.task_manager.attach_runtime_task(rec.task_id, task)
+            return rec, True
+
+        # Queued path: concurrency slots are full; enqueue and submit when a slot opens.
         rec = self.task_manager.create_record(
-            session_key=self._session_key(event),
-            sender_id=self._sender_id(event),
+            session_key=session_key,
+            umo=umo,
+            sender_id=sender_id,
             prompt=final_prompt,
             model=resolved_model,
             seconds=resolved_seconds,
             size=resolved_size,
             preset=used_preset,
             image_count=len(images),
+            status="queued",
         )
-        task = asyncio.create_task(self._run_video_task(event, rec, images))
+        task = asyncio.create_task(self._run_queued_task(rec, images, fallback_event=event))
         self.task_manager.attach_runtime_task(rec.task_id, task)
-        return rec
+        return rec, False
 
-    # ------------------------------------------------------------------
-    # LLM Tools
-    # ------------------------------------------------------------------
-
-    @filter.llm_tool(name="generate_video")
-    async def tool_generate_video(
-        self,
-        event: AstrMessageEvent,
-        prompt: str,
-        seconds: int = 0,
-        size: str = "",
-        model: str = "",
-        preset: str = "",
-        use_images: bool = True,
-        use_context_images: bool = False,
-    ) -> str:
-        """提交异步视频生成任务（文生视频或图生视频），生成完成后自动发送视频到当前聊天。
-
-        Args:
-            prompt(string): 详细的视频画面、主体动作与镜头运镜描述（必填）。
-            seconds(number): 视频时长（秒，1-15），不指定传 0 使用默认值。
-            size(string): 画面比例或分辨率（如 16:9、9:16、1:1、4:3、3:4、1280x720），不指定留空。
-            model(string): 指定视频模型 ID 或关键词（如 kling、minimax、workbuddy-ai），不指定留空。
-            preset(string): 可选视频预设名称，不指定留空。
-            use_images(boolean): 是否使用当前消息附带或引用的图片进行图生视频，默认 true。
-            use_context_images(boolean): 当用户提及“刚才那张图”但未附带/引用图片时设为 true，从会话近期图片缓存取图，默认 false。
-        """
-        if not bool(self.config.get("enable_llm_tool", True)):
-            return "管理员已关闭自然语言视频生成工具，请提示用户使用 /视频 指令。"
-
-        try:
-            rec = await self._enqueue_video_job(
-                event,
-                prompt=prompt,
-                seconds=seconds if seconds > 0 else None,
-                size=size or None,
-                model=model or None,
-                preset=preset or None,
-                use_images=use_images,
-                use_context_images=use_context_images,
-            )
-        except Exception as exc:
-            logger.error("[magpie_video] LLM 工具提交任务失败: %s", exc)
-            return f"视频任务提交失败：{exc}"
-
-        extras = []
-        if rec.preset:
-            extras.append(f"预设: {rec.preset}")
-        if rec.image_count > 0:
-            mode = "首帧图生视频" if rec.image_count == 1 else f"{rec.image_count}图参考"
-            extras.append(mode)
-        extra_text = f"（{' · '.join(extras)}）" if extras else ""
-        queue_note = (
-            f"当前排第 {self.task_manager.active_count()} 位，"
-            if self.task_manager.active_count() > self.task_manager.max_concurrent
-            else ""
-        )
-        return (
-            f"视频任务 #{rec.seq} 已加入队列{extra_text}：{queue_note}"
-            f"模型 {rec.model}，{rec.seconds}s，{rec.size}。"
-            "生成通常需要 1~2 分钟，完成后会自动发送到当前对话。"
-            "请简短告知用户任务编号并耐心等待，不要重复调用 generate_video。"
-        )
-
-    @filter.llm_tool(name="manage_video_tasks")
-    async def tool_manage_video_tasks(
-        self,
-        event: AstrMessageEvent,
-        action: str = "list",
-        task_ref: str = "",
-    ) -> str:
-        """查询、取消或补发当前聊天的视频生成任务。
-
-        Args:
-            action(string): 操作类型，可选 list（列出近期任务）、status（查单个任务详情）、cancel（取消任务）、fetch（拉取并发送视频）。
-            task_ref(string): 任务编号（如 1）、内部ID 或 video_id；留空默认操作本会话最近一条任务。
-        """
-        if not bool(self.config.get("enable_llm_tool", True)):
-            return "管理员已关闭自然语言视频工具，请使用 /视频任务、/视频取消 或 /取视频 指令。"
-
-        act = (action or "list").strip().lower()
-        session_key = self._session_key(event)
-
-        if act in ("list", "ls"):
-            return self.task_manager.format_session_summary(session_key)
-
-        rec = self.task_manager.resolve_task(session_key, task_ref)
-        if not rec:
-            return f"未找到匹配的视频任务（参考: {task_ref or '最新'}）。"
-
-        if act in ("status", "detail", "get"):
-            return self.task_manager.format_task_detail(rec)
-
-        if act in ("cancel", "stop", "abort"):
-            _, msg = self.task_manager.cancel_task(rec)
-            return msg
-
-        if act in ("fetch", "send", "retry", "download"):
-            return await self._fetch_and_deliver_record(event, rec)
-
-        return f"不支持的操作 action={action}，请使用 list、status、cancel 或 fetch。"
-
-    async def _fetch_and_deliver_record(
+    async def fetch_and_deliver_record(
         self,
         event: AstrMessageEvent,
         rec: VideoTaskRecord,
-    ) -> str:
+    ) -> tuple[bool, str]:
+        """Re-send cached MP4, download completed video, or resume background polling."""
+        umo = str(getattr(event, "unified_msg_origin", "") or rec.umo or rec.session_key)
+        if not rec.umo and umo:
+            self.task_manager.update(rec, umo=umo)
+
         if rec.has_local_file():
             try:
-                await event.send(MessageChain([Video.fromFileSystem(rec.local_path)]))
-                return f"已从本地缓存重新发送视频任务 #{rec.seq}。"
+                await self._download_and_deliver_video(rec, fallback_event=event)
+                return True, f"已从本地缓存重新主动发送任务 #{rec.seq} 的视频。"
             except Exception as exc:
-                return f"发送本地缓存视频失败：{exc}"
+                return False, f"重新发送本地视频失败：{exc}"
 
         if not rec.video_id:
-            return f"任务 #{rec.seq} 尚未获得远端 video_id（当前状态: {rec.status_label()}）。"
+            if rec.status in ACTIVE_STATUSES:
+                return True, f"任务 #{rec.seq} 正在排队等待提交，完成后会自动主动发送。"
+            return False, f"任务 #{rec.seq} 尚未生成远端 video_id（当前状态：{rec.status_label()}）。"
 
         client = self._get_client()
         try:
             job = await client.get_video(rec.video_id)
         except Exception as exc:
-            return f"查询任务 #{rec.seq} 远端状态失败：{exc}"
+            return False, f"查询远端视频状态失败：{exc}"
 
         if job.status in ("completed", "succeeded", "done"):
             try:
-                await self._download_and_send_video(event, rec)
+                await self._download_and_deliver_video(rec, fallback_event=event)
                 self.task_manager.update(rec, status="completed", progress=100, error="")
-                return f"已拉取并发送视频任务 #{rec.seq}。"
+                return True, f"已拉取并主动发送视频任务 #{rec.seq}。"
             except Exception as exc:
-                return f"下载或发送视频任务 #{rec.seq} 失败：{exc}"
+                return False, f"下载或发送视频任务 #{rec.seq} 失败：{exc}"
 
         if job.status in ("failed", "cancelled", "canceled", "error"):
             err_detail = ""
@@ -813,41 +972,19 @@ class MagpieVideoPlugin(Star):
                 err_detail = str(raw_err.get("message") if isinstance(raw_err, dict) else raw_err)
             msg = format_generation_failure_hint(rec.seq, err_detail or f"status={job.status}")
             self.task_manager.update(rec, status="failed", error=err_detail or f"status={job.status}")
-            return msg
+            return False, msg
 
-        self.task_manager.update(rec, status="running", progress=job.progress)
-        task = asyncio.create_task(self._resume_polling_record(event, rec))
-        self.task_manager.attach_runtime_task(rec.task_id, task)
-        return f"任务 #{rec.seq} 仍在云端生成中（进度 {job.progress}%），已继续后台等待，完成后自动发送。"
-
-    async def _resume_polling_record(self, event: AstrMessageEvent, rec: VideoTaskRecord) -> None:
-        client = self._get_client()
-        try:
-            await client.wait_until_ready(
-                rec.video_id,
-                initial_delay=8.0,
-                poll_interval=float(self.config.get("poll_interval", 12)),
-                rate_limit_backoff=float(self.config.get("rate_limit_backoff", 15)),
-                max_wait_seconds=float(self.config.get("max_wait_seconds", 600)),
-                on_progress=lambda j: self.task_manager.update(rec, progress=j.progress),
+        self.task_manager.update(rec, status="running", progress=job.progress, error="")
+        if rec.task_id not in self.task_manager._runtime_tasks:
+            task = asyncio.create_task(
+                self._poll_until_done_and_deliver(
+                    rec,
+                    initial_delay=8.0,
+                    fallback_event=event,
+                )
             )
-            await self._download_and_send_video(event, rec)
-            self.task_manager.update(rec, status="completed", progress=100, error="")
-        except asyncio.CancelledError:
-            self.task_manager.update(rec, status="cancelled", error="用户手动取消")
-            raise
-        except VideoGenerationFailedError as exc:
-            self.task_manager.update(rec, status="failed", error=str(exc))
-            await self._safe_send_text(event, format_generation_failure_hint(rec.seq, str(exc)))
-        except VideoTimeoutError as exc:
-            self.task_manager.update(rec, status="timeout", error=str(exc))
-            await self._safe_send_text(
-                event,
-                f"⏳ 任务 #{rec.seq} 仍未完成，请稍后再发 /取视频 {rec.seq}",
-            )
-        except Exception as exc:
-            self.task_manager.update(rec, status="failed", error=str(exc))
-            await self._safe_send_text(event, f"❌ 任务 #{rec.seq} 拉取失败：{exc}")
+            self.task_manager.attach_runtime_task(rec.task_id, task)
+        return True, f"任务 #{rec.seq} 仍在云端渲染中（进度 {job.progress}%），后台正在持续等待，完成后自动主动发送。"
 
     # ------------------------------------------------------------------
     # Commands
@@ -864,15 +1001,15 @@ class MagpieVideoPlugin(Star):
             prompt = extract_quoted_text(event)
         if not prompt and not preset:
             yield event.plain_result(
-                "用法：/视频 [预设名] [时长如 5s] [比例如 9:16] [--model 关键词] [--recent] <画面与动作描述>\n"
-                "示例：/视频 电影感 5s 9:16 一只橘猫在木桌上伸懒腰，慢动作\n"
+                "用法：/视频 [预设名] [时长如 5s] [比例如 9:16/竖屏/横屏] [--model 关键词] [--recent] <画面与动作描述>\n"
+                "示例：/视频 电影叙事 6s 9:16 一只橘猫在阳光下的木桌上缓慢伸懒腰\n"
                 "提示：附带图片/引用带图自动图生视频，加 --recent 可用你刚发过的图片；\n"
                 "相关指令：/视频任务、/视频取消、/取视频、/视频模型、/视频预设"
             )
             return
 
         try:
-            rec = await self._enqueue_video_job(
+            rec, submitted_now = await self.submit_video_job(
                 event,
                 prompt=prompt,
                 seconds=seconds,
@@ -894,18 +1031,19 @@ class MagpieVideoPlugin(Star):
             tags.append("首帧图生视频")
         elif rec.image_count > 1:
             tags.append(f"{rec.image_count}图参考")
+        state_word = "已提交云端渲染" if submitted_now else "已加入等待队列"
         yield event.plain_result(
-            f"🎬 任务 #{rec.seq} 已提交（{' · '.join(tags)}）\n"
-            f"预计 1~2 分钟完成后自动发送，可用 /视频任务 {rec.seq} 查看进度或 /视频取消 {rec.seq} 取消。"
+            f"🎬 任务 #{rec.seq} {state_word}（{' · '.join(tags)}）\n"
+            f"生成完成后将自动主动发送，可用 /视频任务 {rec.seq} 查看进度或 /视频取消 {rec.seq} 取消。"
         )
 
     @filter.command("video_tasks", alias={"视频任务"})
     async def cmd_video_tasks(self, event: AstrMessageEvent):
-        """查看当前会话任务列表或单个任务详情"""
+        """查看当前会话任务列表，或 /视频任务 <编号> 看详情"""
         arg = _CMD_PREFIX_RE.sub("", (event.message_str or "").strip(), count=1).strip()
         session_key = self._session_key(event)
         if not arg:
-            yield event.plain_result(self.task_manager.format_session_summary(session_key))
+            yield event.plain_result(self.task_manager.format_task_list(session_key))
             return
         rec = self.task_manager.resolve_task(session_key, arg)
         if not rec:
@@ -915,25 +1053,26 @@ class MagpieVideoPlugin(Star):
 
     @filter.command("video_cancel", alias={"视频取消"})
     async def cmd_video_cancel(self, event: AstrMessageEvent):
-        """取消排队或运行中的视频任务"""
+        """取消排队或渲染中的视频任务：/视频取消 [编号]"""
         arg = _CMD_PREFIX_RE.sub("", (event.message_str or "").strip(), count=1).strip()
-        rec = self.task_manager.resolve_task(self._session_key(event), arg)
+        session_key = self._session_key(event)
+        rec = self.task_manager.resolve_task(session_key, arg)
         if not rec:
-            yield event.plain_result("未找到可取消的视频任务，请先用 /视频任务 查看编号。")
+            yield event.plain_result("当前没有可取消的视频任务。")
             return
         _, msg = self.task_manager.cancel_task(rec)
         yield event.plain_result(msg)
 
     @filter.command("video_get", alias={"取视频"})
     async def cmd_video_get(self, event: AstrMessageEvent):
-        """按短编号或远端 video_id 拉取并发送视频"""
+        """按短编号或 video_id 拉取/重发视频：/取视频 [编号或video_id]"""
         arg = _CMD_PREFIX_RE.sub("", (event.message_str or "").strip(), count=1).strip()
         session_key = self._session_key(event)
         rec = self.task_manager.resolve_task(session_key, arg)
 
         if rec:
-            msg = await self._fetch_and_deliver_record(event, rec)
-            if not msg.startswith(("已拉取并发送", "已从本地缓存重新发送")):
+            ok, msg = await self.fetch_and_deliver_record(event, rec)
+            if not ok or "仍在云端" in msg or "排队" in msg:
                 yield event.plain_result(msg)
             return
 
@@ -942,6 +1081,7 @@ class MagpieVideoPlugin(Star):
                 seq=0,
                 task_id="manual",
                 session_key=session_key,
+                umo=str(getattr(event, "unified_msg_origin", "") or session_key),
                 sender_id=self._sender_id(event),
                 prompt="manual fetch",
                 model="unknown",
@@ -950,8 +1090,8 @@ class MagpieVideoPlugin(Star):
                 video_id=arg,
                 status="running",
             )
-            msg = await self._fetch_and_deliver_record(event, temp_rec)
-            if not msg.startswith("已拉取并发送"):
+            ok, msg = await self.fetch_and_deliver_record(event, temp_rec)
+            if not ok or "仍在云端" in msg:
                 yield event.plain_result(msg)
             return
 
@@ -970,13 +1110,14 @@ class MagpieVideoPlugin(Star):
                 models.append(target)
                 self.config["available_models"] = models
             self._save_config()
+            self._refresh_tool_schemas()
             yield event.plain_result(f"✅ 默认视频模型已切换为：{target}")
             return
 
         default_m = self._resolve_model(None)
         lines = [
             "🎬 Magpie 视频模型列表：",
-            f"- 默认参数: {self._resolve_seconds(None)}s · {self._resolve_size(None)} | 自然语言工具: {'开' if self.config.get('enable_llm_tool', True) else '关'}",
+            f"- 默认参数: {self._resolve_seconds(None, default_m)}s · {self._resolve_size(None)} | 发送模式: {self.config.get('delivery_mode', 'proactive')} | 自然语言工具: {'开' if self.config.get('enable_llm_tool', True) else '关'}",
         ]
         for idx, m in enumerate(models, 1):
             mark = " ← 当前默认" if m == default_m else ""
@@ -996,7 +1137,7 @@ class MagpieVideoPlugin(Star):
                 return
             lines = ["🎨 当前视频预设列表："]
             for name, content in presets.items():
-                preview = content if len(content) <= 60 else content[:59] + "…"
+                preview = content if len(content) <= 64 else content[:63] + "…"
                 lines.append(f"- {name}: {preview}")
             lines.append("用法：/视频 <预设名> <描述> | /视频预设 添加 名称:内容 | /视频预设 删除 名称")
             yield event.plain_result("\n".join(lines))
@@ -1012,6 +1153,7 @@ class MagpieVideoPlugin(Star):
             presets[name] = content
             self.config["presets"] = serialize_presets_config(presets)
             self._save_config()
+            self._refresh_tool_schemas()
             yield event.plain_result(f"✅ 已保存视频预设「{name}」。")
             return
 
@@ -1023,12 +1165,14 @@ class MagpieVideoPlugin(Star):
             del presets[name]
             self.config["presets"] = serialize_presets_config(presets)
             self._save_config()
+            self._refresh_tool_schemas()
             yield event.plain_result(f"🗑️ 已删除视频预设「{name}」。")
             return
 
         yield event.plain_result("用法：/视频预设 | /视频预设 添加 名称:内容 | /视频预设 删除 名称")
 
     async def terminate(self):
-        """Cleanly cancel background polling tasks when plugin unloads."""
+        """Cleanly cancel background polling tasks and unregister LLM tools on unload."""
+        self._unregister_llm_tools()
         await self.task_manager.cancel_all()
         self.context_image_cache.clear()

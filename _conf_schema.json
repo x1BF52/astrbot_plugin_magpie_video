@@ -32,7 +32,7 @@
   "available_models": {
     "description": "可用视频模型列表（供别名匹配与 /视频模型 切换）",
     "type": "list",
-    "hint": "支持自然语言或指令里写关键词（如 kling、minimax、workbuddy-ai）自动匹配",
+    "hint": "支持自然语言或指令里写关键词（如 kling、minimax、可灵、海螺、workbuddy-ai）自动匹配",
     "default": [
       "mpccb/workbuddy/kling-video-v3",
       "mpccb/workbuddy/minimax-video-h3",
@@ -42,7 +42,7 @@
   "default_seconds": {
     "description": "默认视频时长（秒）",
     "type": "int",
-    "hint": "有效范围 1-15，建议默认 5 秒",
+    "hint": "有效范围 1-15（MiniMax H3 为 4-15s，Kling v3 为 3-15s），建议默认 5 秒",
     "default": 5
   },
   "default_size": {
@@ -56,34 +56,39 @@
     "type": "list",
     "hint": "可在 /视频 <预设名> <描述> 或自然语言里调用，也可用 /视频预设 命令管理",
     "default": [
-      "电影感: cinematic lighting, smooth slow push-in camera, shallow depth of field, natural motion, film color grading",
-      "慢动作特写: ultra smooth slow motion close-up shot, static camera, crisp physical details, soft directional light",
-      "动漫动感: high-quality anime style, fluid character animation, expressive hair and cloth movement, dynamic tracking camera"
+      "电影叙事: 35mm anamorphic lens, shallow depth of field, natural film grain, deliberate slow push-in camera, grounded ambient sound",
+      "慢动作特写: smooth slow-motion close-up, locked-off 85mm lens, crisp physical micro-details, directional soft rim light",
+      "动漫动感: high-craft 2D anime cinematography, expressive cloth and hair physics, dynamic low-angle tracking camera, crisp key lighting",
+      "产品广告: studio macro product film, controlled specular highlights, smooth orbital dolly shot, clean foley sound design"
     ]
+  },
+  "delivery_mode": {
+    "description": "后台成片与状态消息发送方式",
+    "type": "string",
+    "options": [
+      "proactive",
+      "reply_first"
+    ],
+    "hint": "proactive：纯主动推送（推荐 QQ 官方 Bot，不受被动回复 msg_id 时效限制，失败自动回退 reply）；reply_first：优先回复原消息，失败转主动推送",
+    "default": "proactive"
   },
   "initial_poll_delay": {
     "description": "提交后首次查询等待秒数",
     "type": "int",
-    "hint": "避免过早轮询触发上游 429 限流，建议 20-30 秒",
-    "default": 25
+    "hint": "避免过早轮询触发上游 429 限流，建议 20 秒",
+    "default": 20
   },
   "poll_interval": {
-    "description": "状态轮询间隔（秒）",
+    "description": "基础状态轮询间隔（秒）",
     "type": "int",
-    "hint": "WorkBuddy 上游限流较严，建议 10-15 秒",
+    "hint": "后台会自动适应性放缓（超过 3 分钟切 20s、超过 8 分钟切 30s），不设超时上限，一直等到远端完成或失败",
     "default": 12
   },
   "rate_limit_backoff": {
-    "description": "遇到 429 限流时的额外退避秒数",
+    "description": "遇到 429 限流时的退避秒数",
     "type": "int",
-    "hint": "遇到 429 (14003) 不会中断任务，会自动退避后继续轮询",
+    "hint": "遇到 WorkBuddy 429 (14003) 不会中断任务，会自动递增退避后继续轮询",
     "default": 15
-  },
-  "max_wait_seconds": {
-    "description": "单次任务最大自动等待秒数",
-    "type": "int",
-    "hint": "QQ 官方单聊被动回复有效 60 分钟，群聊超时后 AstrBot 也会自动降级为主动发送；默认 600 秒（10 分钟），超时后仍可用 /取视频 <编号> 补发",
-    "default": 600
   },
   "max_concurrent_tasks": {
     "description": "同时执行的最大视频生成并发数",
@@ -122,15 +127,15 @@
     "default": 30
   },
   "enable_llm_tool": {
-    "description": "启用 LLM 自然语言视频工具（generate_video / manage_video_tasks）",
+    "description": "启用 LLM 自然语言视频工具（generate_video / manage_video_tasks / get_video_script_guide）",
     "type": "bool",
-    "hint": "开启后可直接在 QQ 里用自然语言生成、查询、取消或重发视频",
+    "hint": "开启后可直接在 QQ 里用自然语言写剧本、分镜、生成、查询、取消或重发视频",
     "default": true
   },
   "inject_llm_skill_prompt": {
-    "description": "向 LLM 注入轻量视频生成技能与当前任务上下文",
+    "description": "向 LLM 注入轻量视频导演能力与任务上下文",
     "type": "bool",
-    "hint": "配合插件自带的 skills/magpie-video-generation/SKILL.md，即使未启用沙盒 Skills 也能让 LLM 精准调用工具",
+    "hint": "即使未开启沙盒 Skills 或文件系统不可读，也能让 LLM 自动知晓编剧手册工具、模型列表、预设与近期缓存图片",
     "default": true
   }
 }
