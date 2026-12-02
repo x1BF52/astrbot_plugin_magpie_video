@@ -1,11 +1,11 @@
-# astrbot_plugin_magpie_video (v2.0.0)
+# astrbot_plugin_magpie_video (v2.0.1)
 
 为 **AstrBot** 开发的视频生成插件，直连 **Magpie** 网关暴露的标准 OpenAI `/v1/videos` 异步视频接口；参考了 [astrbot_plugin_image_generation](https://github.com/Railgun19457/astrbot_plugin_image_generation) 的核心交互与任务架构，专门针对 **QQ 官方 Bot** 与 WorkBuddy 上游限流场景做了优化，并**随插件附带原生 AstrBot Skill**。
 
 ## 核心特性
 
 - **随插件附带原生 AstrBot Skill + 轻量动态注入**：
-  - 内置 `skills/magpie-video-generation/SKILL.md`，AstrBot 的 `SkillManager` 会自动发现并注册为插件 Skill，指导 LLM 按「主体场景 + 动作 + 运镜 + 光影」扩写提示词、规范调用 `generate_video` / `manage_video_tasks`；
+  - 内置 `skills/magpie-video-generation/SKILL.md`，AstrBot 的 `SkillManager` 会自动发现并注册为插件 Skill，指导 LLM 按「主体场景 + 动作 + 运镜 + 光影」扩写提示词、自动将版权 IP 角色名转为外貌视觉描述规避风控，并规范调用 `generate_video` / `manage_video_tasks`；
   - 同时提供可开关的 `inject_llm_skill_prompt`（默认开启），通过 `on_llm_request` 动态注入当前可用模型、预设、近期图片缓存与活跃任务状态（不污染对话历史），即使未启用沙盒 Skills 也能丝滑调用。
 - **双 LLM 工具（自然语言全流程）**：
   - `generate_video`：自然语言文生视频 / 图生视频 / 多图参考 / 预设风格；
@@ -19,7 +19,7 @@
 - **QQ 官方 Bot 专属适配 & 429 温和轮询**：
   - 通过 `Video.fromFileSystem(...)` 走 AstrBot 内置 QQ 官方富媒体上传（含大图分片上传），无需公网暴露视频地址；
   - 提示文本关闭 QQ Markdown 解析避免下划线被吞，且明确区分“上游风控审核拒绝”与“超时可补发”；
-  - 针对 WorkBuddy `429 (14003)` 限流做了首次延迟 + 温和间隔 + 429 退避；贴合 QQ 官方 Bot 300 秒被动回复窗口（默认等 265s），超时后可用 `/取视频 <编号>` 用新 `msg_id` 补发；
+  - 针对 WorkBuddy `429 (14003)` 限流做了首次延迟 + 温和间隔 + 429 退避；默认等待上限 **600 秒（10 分钟）**，支持 AstrBot 被动回复失败时自动降级为主动消息发送，超时后仍可用 `/取视频 <编号>` 补发；
   - 支持多 API Key 逗号/换行轮询、HTTP 代理与可选本地 MP4 持久化缓存。
 
 ## 安装与更新

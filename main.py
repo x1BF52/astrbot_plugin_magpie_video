@@ -211,7 +211,7 @@ def format_generation_failure_hint(seq: int, err_text: str) -> str:
     "astrbot_plugin_magpie_video",
     "x1BF52",
     "接入 Magpie / OpenAI /v1/videos 视频生成（自带 Skill、自然语言工具、图片缓存、任务队列与 QQ 官方 Bot）",
-    "2.0.0",
+    "2.0.1",
     "https://github.com/x1BF52/astrbot_plugin_magpie_video",
 )
 class MagpieVideoPlugin(Star):
@@ -447,7 +447,7 @@ class MagpieVideoPlugin(Star):
         if recent_tasks:
             lines.append(f"- {recent_tasks}")
         lines.append(
-            "- 调用要点: 将口语扩写为「主体场景+1~2个连贯动作+镜头运镜+光影」；提交后简短告知等待，切勿重复调用 generate_video。"
+            "- 调用要点: 将口语扩写为「主体场景+1~2个连贯动作+镜头运镜+光影」；遇版权IP角色名或明星名（如灭霸、钢铁侠等）勿直写专有名词，改写为外貌服饰等视觉描述以通过风控；提交后简短告知等待，切勿重复调用 generate_video。"
         )
         block = "\n".join(lines)
 
@@ -473,6 +473,26 @@ class MagpieVideoPlugin(Star):
             except OSError:
                 pass
 
+    async def _send_chain_with_proactive_fallback(
+        self,
+        event: AstrMessageEvent,
+        chain: MessageChain,
+    ) -> None:
+        """Send via event.send first, falling back to proactive context.send_message if needed."""
+        try:
+            await event.send(chain)
+        except Exception as send_err:
+            umo = getattr(event, "unified_msg_origin", None)
+            ctx_send = getattr(self.context, "send_message", None)
+            if umo and callable(ctx_send):
+                logger.warning(
+                    "[magpie_video] event.send 失败（%s），尝试通过 context.send_message 主动推送",
+                    send_err,
+                )
+                await ctx_send(umo, chain)
+            else:
+                raise
+
     async def _download_and_send_video(
         self,
         event: AstrMessageEvent,
@@ -482,7 +502,9 @@ class MagpieVideoPlugin(Star):
     ) -> None:
         """Download video (or reuse persisted local copy) and push via Video.fromFileSystem."""
         if rec.has_local_file():
-            await event.send(MessageChain([Video.fromFileSystem(rec.local_path)]))
+            await self._send_chain_with_proactive_fallback(
+                event, MessageChain([Video.fromFileSystem(rec.local_path)])
+            )
             return
 
         client = self._get_client()
@@ -501,7 +523,9 @@ class MagpieVideoPlugin(Star):
             if persist:
                 self.task_manager.update(rec, local_path=file_path)
                 self._prune_persisted_videos()
-            await event.send(MessageChain([Video.fromFileSystem(file_path)]))
+            await self._send_chain_with_proactive_fallback(
+                event, MessageChain([Video.fromFileSystem(file_path)])
+            )
         finally:
             if not persist and file_path and os.path.exists(file_path):
                 try:
@@ -520,7 +544,7 @@ class MagpieVideoPlugin(Star):
         initial_delay = float(self.config.get("initial_poll_delay", 25))
         poll_interval = float(self.config.get("poll_interval", 12))
         backoff = float(self.config.get("rate_limit_backoff", 15))
-        max_wait = float(self.config.get("max_wait_seconds", 265))
+        max_wait = float(self.config.get("max_wait_seconds", 600))
 
         try:
             async with self.task_manager.semaphore:
@@ -592,13 +616,12 @@ class MagpieVideoPlugin(Star):
             retry_tip = f"\n可尝试重新拉取：/取视频 {rec.seq}" if rec.video_id else ""
             await self._safe_send_text(event, f"❌ 视频任务 #{rec.seq} 发送异常：{exc}{retry_tip}")
 
-    @staticmethod
-    async def _safe_send_text(event: AstrMessageEvent, text: str) -> None:
+    async def _safe_send_text(self, event: AstrMessageEvent, text: str) -> None:
         try:
             chain = MessageChain([Plain(text)])
             if hasattr(chain, "use_markdown_"):
                 chain.use_markdown_ = False
-            await event.send(chain)
+            await self._send_chain_with_proactive_fallback(event, chain)
         except Exception as exc:
             logger.error("[magpie_video] 发送文本提示失败: %s", exc)
 
@@ -805,7 +828,7 @@ class MagpieVideoPlugin(Star):
                 initial_delay=8.0,
                 poll_interval=float(self.config.get("poll_interval", 12)),
                 rate_limit_backoff=float(self.config.get("rate_limit_backoff", 15)),
-                max_wait_seconds=float(self.config.get("max_wait_seconds", 265)),
+                max_wait_seconds=float(self.config.get("max_wait_seconds", 600)),
                 on_progress=lambda j: self.task_manager.update(rec, progress=j.progress),
             )
             await self._download_and_send_video(event, rec)

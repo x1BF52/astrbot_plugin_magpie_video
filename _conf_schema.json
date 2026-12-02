@@ -82,8 +82,8 @@
   "max_wait_seconds": {
     "description": "单次任务最大自动等待秒数",
     "type": "int",
-    "hint": "QQ 官方 Bot 被动回复 msg_id 有效期为 300 秒，建议设为 260-265 秒留出上传时间；超时后可用 /取视频 <编号> 补发",
-    "default": 265
+    "hint": "QQ 官方单聊被动回复有效 60 分钟，群聊超时后 AstrBot 也会自动降级为主动发送；默认 600 秒（10 分钟），超时后仍可用 /取视频 <编号> 补发",
+    "default": 600
   },
   "max_concurrent_tasks": {
     "description": "同时执行的最大视频生成并发数",

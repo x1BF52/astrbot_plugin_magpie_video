@@ -272,7 +272,7 @@ class MagpieVideoClient:
         initial_delay: float = 25.0,
         poll_interval: float = 12.0,
         rate_limit_backoff: float = 15.0,
-        max_wait_seconds: float = 265.0,
+        max_wait_seconds: float = 600.0,
         on_progress: Callable[[VideoJob], None] | None = None,
     ) -> VideoJob:
         start = time.monotonic()
