@@ -28,7 +28,12 @@ from astrbot.api.message_components import Image, Plain, Reply, Video
 from astrbot.api.star import Context, Star, StarTools, register
 
 from .context_image_cache import RecentContextImageCache
-from .director import format_director_card, run_isolated_director
+from .director import (
+    format_director_card,
+    max_prompt_chars_for_model,
+    run_isolated_director,
+    safe_trim_prompt,
+)
 from .llm_tools import (
     GenerateVideoTool,
     GetVideoScriptGuideTool,
@@ -238,7 +243,7 @@ def format_generation_failure_hint(seq: int, err_text: str) -> str:
     "astrbot_plugin_magpie_video",
     "x1BF52",
     "Magpie / OpenAI /v1/videos 独立导演与视频生成插件（零上下文 /导演 指令、自主编剧定参、纯主动无超时推送、QQ 官方 Bot）",
-    "3.1.0",
+    "3.1.1",
     "https://github.com/x1BF52/astrbot_plugin_magpie_video",
 )
 class MagpieVideoPlugin(Star):
@@ -870,6 +875,17 @@ class MagpieVideoPlugin(Star):
         resolved_model = self._resolve_model(model)
         resolved_seconds = self._resolve_seconds(seconds, resolved_model)
         resolved_size = self._resolve_size(size)
+
+        # Enforce upstream model character limit deterministically so HTTP 400 never happens
+        prompt_limit = max_prompt_chars_for_model(resolved_model)
+        if len(final_prompt) > prompt_limit:
+            logger.warning(
+                "[magpie_video] prompt 长度 %d 超过 %s 上限 %d，自动安全裁剪",
+                len(final_prompt),
+                resolved_model,
+                prompt_limit,
+            )
+            final_prompt = safe_trim_prompt(final_prompt, prompt_limit)
 
         if precollected_images is not None:
             images = list(precollected_images)[:4]

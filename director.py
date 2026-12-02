@@ -37,6 +37,35 @@ class DirectorBlueprint:
     raw_text: str = ""
 
 
+def max_prompt_chars_for_model(model: str | None) -> int:
+    """Return upstream hard character limit for a video model."""
+    m = (model or "").lower()
+    if "minimax" in m or "h3" in m:
+        return 2000
+    if "kling" in m:
+        return 2500
+    return 2500
+
+
+def safe_trim_prompt(prompt: str, max_chars: int) -> str:
+    """Deterministically fit prompt within max_chars, preferring clean sentence/line breaks."""
+    text = (prompt or "").strip()
+    if len(text) <= max_chars:
+        return text
+    # First collapse redundant blank lines and repeated spaces
+    compact = re.sub(r"[ \t]+", " ", text)
+    compact = re.sub(r"\n{2,}", "\n", compact).strip()
+    if len(compact) <= max_chars:
+        return compact
+    # Trim cleanly at the last newline or sentence boundary before max_chars
+    head = compact[:max_chars]
+    for sep in ("\n", ". ", "。", "; ", ", "):
+        idx = head.rfind(sep)
+        if idx >= int(max_chars * 0.75):
+            return head[: idx + len(sep)].strip()
+    return head.rstrip()
+
+
 def build_director_system_prompt(
     *,
     available_models: list[str],
@@ -102,6 +131,10 @@ def build_director_system_prompt(
 2. 若用户未指定台词且剧情适合人物开口，主动创作 1-2 句极有张力的原创中文台词，并精确标注在对应秒段（每 3 秒最多 6-10 个汉字），同步写进 `dialogue_zh` 与英文 `prompt` 中。
 3. 严格遵守双层防风控：绝不在 `prompt` 中直写版权 IP 角色名（防 1026），也不做 1:1 标志性特征翻译（如“紫色光头+彩宝手套”仍会触发 1027 输出风控！必须原创艺术重构角色外观，并将爆炸冲击替换为柔和的金色光尘/云雾涟漪）。
 4. 若用户附带了首帧/参考图（图生视频），不要推翻原图主体外貌与构图，聚焦第 0 秒之后的动作、运镜与声景演变。
+5. **严格控制 `prompt` 字数上限（极重要，超长会被网关 HTTP 400 拒收）**：
+   - 选用 `kling`（`kling-video-v3`）时，`prompt` **硬上限 2500 字符**，请精准凝练控制在 **1200–2000 字符**之间；
+   - 选用 `minimax`（`minimax-video-h3`）时，`prompt` **硬上限 2000 字符**，请精准凝练控制在 **900–1600 字符**之间；
+   - 用高密度电影镜头语言写清每一秒，不要堆砌冗长重复的形容词。
 """
 
 
@@ -252,7 +285,11 @@ async def run_isolated_director(
     provider_id = (director_provider_id or "").strip()
     llm_generate = getattr(context, "llm_generate", None)
 
-    async def _call_once(with_images: list[str] | None) -> str:
+    async def _call_once(
+        sys_prompt: str,
+        usr_prompt: str,
+        with_images: list[str] | None,
+    ) -> str:
         # Path 1: AstrBot >= 4.5.7 SDK `context.llm_generate` with empty contexts=[]
         if callable(llm_generate):
             resolved_pid = provider_id
@@ -268,9 +305,9 @@ async def run_isolated_director(
             if resolved_pid:
                 resp = await llm_generate(
                     chat_provider_id=resolved_pid,
-                    prompt=user_prompt,
+                    prompt=usr_prompt,
                     image_urls=with_images or None,
-                    system_prompt=system_prompt,
+                    system_prompt=sys_prompt,
                     contexts=[],
                 )
                 return _extract_llm_response_text(resp)
@@ -294,23 +331,23 @@ async def run_isolated_director(
             raise RuntimeError("未找到可用的聊天 LLM Provider，请在 AstrBot 中配置默认聊天模型或在插件中填写 director_provider_id。")
 
         resp = await prov.text_chat(
-            prompt=user_prompt,
+            prompt=usr_prompt,
             image_urls=with_images or None,
             contexts=[],
-            system_prompt=system_prompt,
+            system_prompt=sys_prompt,
         )
         return _extract_llm_response_text(resp)
 
     imgs = list(image_urls or [])
     try:
-        raw_text = await _call_once(imgs if imgs else None)
+        raw_text = await _call_once(system_prompt, user_prompt, imgs if imgs else None)
     except Exception as exc:
         if imgs:
             logger.warning(
                 "[magpie_video] 独立导演携带参考图调用失败（可能当前聊天模型不支持视觉），自动回退纯文本模式: %s",
                 exc,
             )
-            raw_text = await _call_once(None)
+            raw_text = await _call_once(system_prompt, user_prompt, None)
         else:
             raise
 
@@ -322,6 +359,40 @@ async def run_isolated_director(
         bp.seconds = locked_seconds
     if locked_size:
         bp.size = locked_size
+
+    # Smart compression pass if the director wrote a prompt exceeding upstream model's hard limit
+    target_model = bp.model or default_model
+    hard_limit = max_prompt_chars_for_model(target_model)
+    safe_target = hard_limit - 150
+    if len(bp.prompt) > hard_limit:
+        logger.info(
+            "[magpie_video] 独立导演 prompt 长度 %d 超过模型上限 %d，自动启动精炼压缩",
+            len(bp.prompt),
+            hard_limit,
+        )
+        compress_sys = (
+            "You are a precision video prompt editor. Condense the given AI video director prompt "
+            f"to STRICTLY UNDER {safe_target} characters (including spaces and punctuation). "
+            "Preserve EVERY shot timecode, character anchor, spatial layout, camera trajectory, "
+            "original Mandarin dialogue in quotes, lighting, and soundscape. "
+            "Remove only redundant adjectives and filler words. Output ONLY the final condensed prompt text, no markdown fences or explanation."
+        )
+        try:
+            condensed = await _call_once(compress_sys, bp.prompt, None)
+            condensed = _THINK_BLOCK_RE.sub("", condensed).strip()
+            m_fence = _CODE_FENCE_RE.search(condensed)
+            if m_fence:
+                condensed = m_fence.group(1).strip()
+            if condensed and len(condensed) <= hard_limit:
+                bp.prompt = condensed
+            elif condensed:
+                bp.prompt = safe_trim_prompt(condensed, hard_limit)
+            else:
+                bp.prompt = safe_trim_prompt(bp.prompt, hard_limit)
+        except Exception as exc:
+            logger.warning("[magpie_video] 精炼压缩失败，使用安全句末裁剪: %s", exc)
+            bp.prompt = safe_trim_prompt(bp.prompt, hard_limit)
+
     return bp
 
 
